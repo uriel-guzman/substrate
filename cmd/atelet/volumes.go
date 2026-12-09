@@ -39,7 +39,15 @@ import (
 // externalVolumeGroups. A driver that supports VOLUME_MOUNT_GROUP gets that
 // group at mount. Otherwise atelet sets it on the volume's top directory, and
 // logs a warning if that fails.
-func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volumes []*ateletpb.Volume, groups map[string]uint32) error {
+//
+// For volumes whose CSI driver opts into per-actor worker JWTs (signaled by a
+// non-empty actor_token_audience), mountExternalVolumes mints a driver-scoped
+// JWT, attaches it to MountVolumeRequest, and registers the mounted volumes
+// with csiTokenRefresher once all mounts succeed.
+func (s *Atelet) mountExternalVolumes(ctx context.Context, actor actorRef, volumes []*ateletpb.Volume, groups map[string]uint32) (*registeredCSIActor, error) {
+	var mountedDrivers []csiMountedDriver
+	driverIndex := make(map[string]int)
+
 	for _, vol := range volumes {
 		// Given that external volumes has been in the codebase for a while and
 		// its preview-ness is solely around the API, and that the impact of
@@ -50,14 +58,14 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volu
 		if ext == nil {
 			continue
 		}
-		hostPath := ateletpath.ExternalVolumeHostPath(actorUID, vol.GetName())
+		hostPath := ateletpath.ExternalVolumeHostPath(actor.uid, vol.GetName())
 		if err := os.MkdirAll(hostPath, 0o750); err != nil {
-			return fmt.Errorf("failed to create mount point %q: %w", hostPath, err)
+			return nil, fmt.Errorf("failed to create mount point %q: %w", hostPath, err)
 		}
 		slog.InfoContext(ctx, "Mounting volume", slog.String("volume_id", ext.GetStorageVolumeId()), slog.String("host_path", hostPath), slog.String("driver_name", ext.GetDriverName()))
 		plugin, err := s.getPlugin(ctx, ext.GetDriverName())
 		if err != nil {
-			return fmt.Errorf("failed to get volume plugin for %q: %w", ext.GetDriverName(), err)
+			return nil, fmt.Errorf("failed to get volume plugin for %q: %w", ext.GetDriverName(), err)
 		}
 		req := volume.MountVolumeRequest{
 			VolumeID:       ext.GetStorageVolumeId(),
@@ -71,8 +79,40 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volu
 			req.VolumeMountGroup = strconv.FormatUint(uint64(gid), 10)
 			setGroup = false
 		}
+		var actorToken cachedWorkerActorJWT
+		audience := ext.GetActorTokenAudience()
+		if audience != "" {
+			actorToken, err = s.workerCSIActorJWT(ctx, actor, ext.GetDriverName(), audience)
+			if err != nil {
+				return nil, fmt.Errorf("failed to mint actor JWT for volume %q (driver %q): %w", ext.GetStorageVolumeId(), ext.GetDriverName(), err)
+			}
+			req.ActorJWT = actorToken.jwt
+		}
 		if err := plugin.MountVolume(ctx, req); err != nil {
-			return fmt.Errorf("failed to mount volume %q to %q: %w", ext.GetStorageVolumeId(), hostPath, err)
+			return nil, fmt.Errorf("failed to mount volume %q to %q: %w", ext.GetStorageVolumeId(), hostPath, err)
+		}
+		if audience != "" {
+			// Retain the base mount parameters without the initial JWT so
+			// periodic refreshes re-publish with a freshly minted token.
+			baseReq := req
+			baseReq.ActorJWT = ""
+			driverName := ext.GetDriverName()
+			if idx, ok := driverIndex[driverName]; ok {
+				mountedDrivers[idx].volumes = append(mountedDrivers[idx].volumes, baseReq)
+				if actorToken.expiry.Before(mountedDrivers[idx].expiry) {
+					mountedDrivers[idx].issuedAt = actorToken.issuedAt
+					mountedDrivers[idx].expiry = actorToken.expiry
+				}
+			} else {
+				driverIndex[driverName] = len(mountedDrivers)
+				mountedDrivers = append(mountedDrivers, csiMountedDriver{
+					driverName: driverName,
+					audience:   audience,
+					volumes:    []volume.MountVolumeRequest{baseReq},
+					issuedAt:   actorToken.issuedAt,
+					expiry:     actorToken.expiry,
+				})
+			}
 		}
 		if setGroup {
 			// A failure doesn't fail the mount. Filesystems like root_squash NFS
@@ -83,7 +123,7 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volu
 			}
 		}
 	}
-	return nil
+	return s.csiTokenRefresher.Register(actor.uid, actor, mountedDrivers), nil
 }
 
 // externalVolumeModeBits are the mode bits atelet adds to an external volume's

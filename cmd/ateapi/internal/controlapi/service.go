@@ -126,7 +126,11 @@ func NewRPCService(
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.csiDriverCache == nil && persistence != nil {
+		s.csiDriverCache = csidrivercache.New(persistence, csidrivercache.DefaultTTL)
+	}
 	s.actorWorkflow = NewActorWorkflow(impl, workerCache, dialer, instruments, egressGatewayAddress, s, objectStorePlugin, gates)
+	s.actorWorkflow.csiDriverCache = s.csiDriverCache
 	s.actorWorkflow.clusterSnapshotLocation = snapshotLocation
 	s.workerWorkflow = NewWorkerWorkflow(impl, dialer, gates)
 	return s, impl

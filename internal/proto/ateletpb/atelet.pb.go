@@ -2458,9 +2458,18 @@ type ExternalVolumeSource struct {
 	// +k8s:eachVal=+k8s:minLength=1
 	// +k8s:eachVal=+k8s:maxBytes=256
 	// +k8s:customValidation # at most 512 bytes in total; no control characters or surrounding whitespace
-	MountOptions  []string `protobuf:"bytes,5,rep,name=mount_options,json=mountOptions,proto3" json:"mount_options,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	MountOptions []string `protobuf:"bytes,5,rep,name=mount_options,json=mountOptions,proto3" json:"mount_options,omitempty"`
+	// actor_token_audience is the effective JWT audience for this volume's CSI
+	// driver when its CsiDriver opts into actor_token, or empty when disabled.
+	// Populated by ate-api-server so atelet mints and refreshes per-actor JWTs
+	// without extra control-plane config lookups.
+	//
+	// +k8s:optional
+	// +k8s:maxLength=512
+	// +k8s:customValidation # not "objectstore-plugin.ate.dev"; no control characters
+	ActorTokenAudience string `protobuf:"bytes,6,opt,name=actor_token_audience,json=actorTokenAudience,proto3" json:"actor_token_audience,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ExternalVolumeSource) Reset() {
@@ -2526,6 +2535,13 @@ func (x *ExternalVolumeSource) GetMountOptions() []string {
 		return x.MountOptions
 	}
 	return nil
+}
+
+func (x *ExternalVolumeSource) GetActorTokenAudience() string {
+	if x != nil {
+		return x.ActorTokenAudience
+	}
+	return ""
 }
 
 type ImageVolumeSource struct {
@@ -4777,14 +4793,15 @@ const file_internal_proto_ateletpb_atelet_proto_rawDesc = "" +
 	"containers\x18\x01 \x03(\v2\x11.atelet.ContainerR\n" +
 	"containers\x12(\n" +
 	"\avolumes\x18\x02 \x03(\v2\x0e.atelet.VolumeR\avolumes\"\x18\n" +
-	"\x16DurableDirVolumeSource\"\xc0\x03\n" +
+	"\x16DurableDirVolumeSource\"\xf2\x03\n" +
 	"\x14ExternalVolumeSource\x12*\n" +
 	"\x11storage_volume_id\x18\x01 \x01(\tR\x0fstorageVolumeId\x12\x1f\n" +
 	"\vdriver_name\x18\x02 \x01(\tR\n" +
 	"driverName\x12V\n" +
 	"\x0evolume_context\x18\x03 \x03(\v2/.atelet.ExternalVolumeSource.VolumeContextEntryR\rvolumeContext\x12Y\n" +
 	"\x0fpublish_context\x18\x04 \x03(\v20.atelet.ExternalVolumeSource.PublishContextEntryR\x0epublishContext\x12#\n" +
-	"\rmount_options\x18\x05 \x03(\tR\fmountOptions\x1a@\n" +
+	"\rmount_options\x18\x05 \x03(\tR\fmountOptions\x120\n" +
+	"\x14actor_token_audience\x18\x06 \x01(\tR\x12actorTokenAudience\x1a@\n" +
 	"\x12VolumeContextEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +

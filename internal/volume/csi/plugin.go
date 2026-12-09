@@ -44,6 +44,9 @@ const (
 	DefaultClientCertPath = "/run/podidentity.podcert.ate.dev/credential-bundle.pem"
 	// DefaultCACertPath is the path to the servicedns trust bundle.
 	DefaultCACertPath = "/run/servicedns.podcert.ate.dev/trust-bundle.pem"
+	// ActorJWTSecretKey is the key in NodePublishVolumeRequest.Secrets carrying
+	// the per-actor worker JWT when a CsiDriver opts into actor_token.
+	ActorJWTSecretKey = "ate.dev/actor_jwt"
 )
 
 type tlsPaths struct {
@@ -417,10 +420,31 @@ func (p *Plugin) SupportsVolumeMountGroup() bool {
 
 // MountVolume maps to CSI Node NodePublishVolume.
 // It also handles NodeStageVolume staging if required by the driver.
+// ActorJWT is delivered only on NodePublishVolumeRequest.Secrets, never on
+// NodeStageVolumeRequest.
 func (p *Plugin) MountVolume(ctx context.Context, req volume.MountVolumeRequest) error {
 	stagingPath, err := p.stageVolume(ctx, req)
 	if err != nil {
 		return err
+	}
+	return p.publishVolume(ctx, stagingPath, req)
+}
+
+// RepublishVolume invokes CSI Node NodePublishVolume directly without
+// re-running NodeStageVolume, used to deliver a refreshed per-actor worker JWT
+// to an already-mounted volume.
+func (p *Plugin) RepublishVolume(ctx context.Context, req volume.MountVolumeRequest) error {
+	var stagingPath string
+	if p.SupportsNodeCapability(csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME) {
+		stagingPath = p.stagingDir(req.VolumeID)
+	}
+	return p.publishVolume(ctx, stagingPath, req)
+}
+
+func (p *Plugin) publishVolume(ctx context.Context, stagingPath string, req volume.MountVolumeRequest) error {
+	var secrets map[string]string
+	if req.ActorJWT != "" {
+		secrets = map[string]string{ActorJWTSecretKey: req.ActorJWT}
 	}
 
 	csiReq := &csi.NodePublishVolumeRequest{
@@ -429,6 +453,7 @@ func (p *Plugin) MountVolume(ctx context.Context, req volume.MountVolumeRequest)
 		TargetPath:        req.TargetPath,
 		VolumeCapability:  mountCapability(req.VolumeMountGroup, req.MountOptions),
 		Readonly:          false,
+		Secrets:           secrets,
 		VolumeContext:     req.VolumeContext,
 		PublishContext:    req.PublishContext,
 	}

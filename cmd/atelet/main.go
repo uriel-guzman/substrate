@@ -567,6 +567,7 @@ func main() {
 	}
 	<-drainDone
 	stopTracker()
+	wmService.csiTokenRefresher.StopAll()
 	// Workers stop once their operations see the cancellation. The bound keeps
 	// one that does not from holding atelet past its telemetry flushes.
 	waitCtx, cancelWait := context.WithTimeout(ctx, 30*time.Second)
@@ -742,12 +743,14 @@ type Atelet struct {
 	mu                 sync.RWMutex
 	volumePlugins      map[string]volume.VolumePluginWorkerPlane
 	systemInfoVolumes  *systemInfoVolumeRefresher
+	csiTokenRefresher  *csiTokenRefresher
 
 	// snapshots tracks each actor's snapshots on this node.
 	snapshots *snapshottracker.Tracker
 	// actorLocks serializes lifecycle RPCs per actor.
 	actorLocks actorlock.Locks
-	// workerActorJWTs mints the JWT every snapshot transfer carries.
+	// workerActorJWTs mints worker-for-actor JWTs for snapshot transfers and
+	// CSI volumes.
 	workerActorJWTs *workerActorJWTs
 
 	// restoreFailures counts each actor's consecutive retryable worker restore
@@ -816,6 +819,7 @@ func NewService(
 		bootID:             bootID,
 		checkpointTimeout:  defaultCheckpointTimeout,
 	}
+	wms.csiTokenRefresher = newCSITokenRefresher(ctx, wms.workerActorJWTs, wms.getPlugin)
 	return wms
 }
 
@@ -825,6 +829,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	}
 
 	actorUID := req.GetActorUid()
+	actor := actorRef{atespace: req.GetAtespace(), name: req.GetActorName(), uid: actorUID}
 	actorRef := resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()}
 
 	// The sandbox binaries are the runtime the control plane assigned the
@@ -874,6 +879,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	}()
 
 	s.systemInfoVolumes.Deregister(actorUID)
+	s.csiTokenRefresher.Deregister(actorUID)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
@@ -908,7 +914,13 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	if err != nil {
 		return nil, err
 	}
-	if err := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups); err != nil {
+	var csiRegistration *registeredCSIActor
+	defer func() {
+		if err != nil && csiRegistration != nil {
+			s.csiTokenRefresher.DeregisterOwned(csiRegistration)
+		}
+	}()
+	if csiRegistration, err = s.mountExternalVolumes(ctx, actor, req.GetSpec().GetVolumes(), groups); err != nil {
 		return nil, err
 	}
 
@@ -1134,6 +1146,7 @@ func (s *Atelet) Checkpoint(ctx context.Context, req *ateletpb.CheckpointRequest
 	}
 
 	s.systemInfoVolumes.Deregister(actorUID)
+	s.csiTokenRefresher.Deregister(actorUID)
 
 	sandboxRec.SnapshotFiles, sandboxRec.DataSnapshotFiles, err = checkpointSnapshotFiles(resp, shouldHaveSnapshots(req))
 	if err != nil {
@@ -1248,6 +1261,7 @@ func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.Check
 			slog.Any("actor", resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()}), slog.Any("err", err))
 	}
 
+	s.csiTokenRefresher.Deregister(actorUID)
 	if err := s.unmountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes()); err != nil {
 		return fmt.Errorf("while unmounting external volumes: %w", err)
 	}
@@ -1700,6 +1714,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	// Canceled so ate-api-server retries instead of crashing the actor. A
 	// failure here points at atelet or the node's disk, not the actor.
 	s.systemInfoVolumes.Deregister(actorUID)
+	s.csiTokenRefresher.Deregister(actorUID)
 	if err := actordirs.ResetActorDirsKeepingVolumes(actorUID); err != nil {
 		return nil, status.Errorf(codes.Canceled, "while resetting actor dirs: %v", err)
 	}
@@ -1849,8 +1864,15 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 	if err != nil {
 		return nil, err
 	}
+	var csiRegistration *registeredCSIActor
+	defer func() {
+		if err != nil && csiRegistration != nil {
+			s.csiTokenRefresher.DeregisterOwned(csiRegistration)
+		}
+	}()
 	tMount := time.Now()
-	mountErr := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups)
+	var mountErr error
+	csiRegistration, mountErr = s.mountExternalVolumes(ctx, actor, req.GetSpec().GetVolumes(), groups)
 	dMount = time.Since(tMount)
 	if mountErr != nil {
 		return nil, mountErr
@@ -2069,6 +2091,7 @@ func (s *Atelet) Terminate(ctx context.Context, req *ateletpb.TerminateRequest) 
 
 	// Deregister after teardown succeeds
 	s.systemInfoVolumes.Deregister(actorUID)
+	s.csiTokenRefresher.Deregister(actorUID)
 
 	// Unmount external volumes
 	if err := s.unmountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes()); err != nil {

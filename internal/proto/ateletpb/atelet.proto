@@ -710,6 +710,16 @@ message ExternalVolumeSource {
   // +k8s:eachVal=+k8s:maxBytes=256
   // +k8s:customValidation # at most 512 bytes in total; no control characters or surrounding whitespace
   repeated string mount_options = 5;
+
+  // actor_token_audience is the effective JWT audience for this volume's CSI
+  // driver when its CsiDriver opts into actor_token, or empty when disabled.
+  // Populated by ate-api-server so atelet mints and refreshes per-actor JWTs
+  // without extra control-plane config lookups.
+  //
+  // +k8s:optional
+  // +k8s:maxLength=512
+  // +k8s:customValidation # not "objectstore-plugin.ate.dev"; no control characters
+  string actor_token_audience = 6;
 }
 
 message ImageVolumeSource {
