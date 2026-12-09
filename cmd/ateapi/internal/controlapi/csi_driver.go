@@ -38,7 +38,12 @@ func (s *RPCService) CreateCsiDriver(ctx context.Context, req *ateapi.CreateCsiD
 	if errs := apivalidation.ValidateCreateCSIDriverRequest(ctx, s.gates, &ateapi.CreateCsiDriverRequest{CsiDriver: in}); len(errs) > 0 {
 		return nil, resources.ToAPIError(errs)
 	}
-	return s.impl.CreateCSIDriver(ctx, in)
+	created, err := s.impl.CreateCSIDriver(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	s.csiDriverCache.Invalidate(created.GetDriverName())
+	return created, nil
 }
 
 func (s *ServiceImpl) CreateCSIDriver(ctx context.Context, driver *ateapi.CsiDriver) (*ateapi.CsiDriver, error) {
@@ -107,7 +112,7 @@ func (s *RPCService) UpdateCsiDriver(ctx context.Context, req *ateapi.UpdateCsiD
 	if errs := apivalidation.ValidateUpdateCSIDriverRequest(ctx, s.gates, &ateapi.UpdateCsiDriverRequest{CsiDriver: in}); len(errs) > 0 {
 		return nil, resources.ToAPIError(errs)
 	}
-	return s.impl.UpdateCSIDriver(ctx, in.GetMetadata().GetName(), store.PreconditionFrom(in), func(toUpdate *ateapi.CsiDriver) error {
+	updated, err := s.impl.UpdateCSIDriver(ctx, in.GetMetadata().GetName(), store.PreconditionFrom(in), func(toUpdate *ateapi.CsiDriver) error {
 		metadata := toUpdate.GetMetadata()
 		proto.Reset(toUpdate)
 		proto.Merge(toUpdate, in)
@@ -115,6 +120,11 @@ func (s *RPCService) UpdateCsiDriver(ctx context.Context, req *ateapi.UpdateCsiD
 		defaults.Apply(toUpdate)
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	s.csiDriverCache.Invalidate(updated.GetDriverName())
+	return updated, nil
 }
 
 func (s *ServiceImpl) UpdateCSIDriver(ctx context.Context, name string, precondition store.Precondition, mutate func(toUpdate *ateapi.CsiDriver) error) (*ateapi.CsiDriver, error) {
@@ -150,7 +160,12 @@ func (s *RPCService) DeleteCsiDriver(ctx context.Context, req *ateapi.DeleteCsiD
 	if errs := apivalidation.ValidateDeleteCSIDriverRequest(ctx, s.gates, req); len(errs) > 0 {
 		return nil, resources.ToAPIError(errs)
 	}
-	return s.impl.DeleteCSIDriver(ctx, req.GetCsiDriver().GetName(), toPreconditions(req.GetOptions()))
+	deleted, err := s.impl.DeleteCSIDriver(ctx, req.GetCsiDriver().GetName(), toPreconditions(req.GetOptions()))
+	if err != nil {
+		return nil, err
+	}
+	s.csiDriverCache.Invalidate(deleted.GetDriverName())
+	return deleted, nil
 }
 
 func (s *ServiceImpl) DeleteCSIDriver(ctx context.Context, name string, precondition store.Precondition) (*ateapi.CsiDriver, error) {

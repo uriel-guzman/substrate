@@ -30,6 +30,7 @@ import (
 	"go.ate.dev/substrate/cmd/ateapi/internal/apiauthn"
 	"go.ate.dev/substrate/cmd/ateapi/internal/authz"
 	"go.ate.dev/substrate/cmd/ateapi/internal/controlapi"
+	"go.ate.dev/substrate/cmd/ateapi/internal/csidrivercache"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workerservice"
@@ -149,6 +150,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 	}, cfg.AteletDialerOptions...)
 	ateletDialer := controlapi.NewAteletDialer(ateletPodInformer.GetIndexer(), cfg.AteletSPIFFEID, cfg.AteletClientCredBundle, cfg.PodIdentityCACerts, dialerOpts...)
 
+	csiDriverCache := csidrivercache.New(cfg.Store, csidrivercache.DefaultTTL)
 	controlSrv, controlImpl := controlapi.NewRPCService(
 		cfg.Store,
 		workerCache,
@@ -162,6 +164,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		cfg.ActorIDCAs,
 		cfg.SnapshotLocation,
 		cfg.PreviewGates,
+		controlapi.WithCSIDriverCache(csiDriverCache),
 	)
 
 	methodGates, err := controlapi.PreviewMethodGates(ateapi.File_api_ateapi_v1_ateapi_proto.Services())
@@ -207,7 +210,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 	)
 	reflection.Register(mux)
 	ateapi.RegisterControlServer(mux, controlSrv)
-	ateapi.RegisterWorkerServiceServer(mux, workerservice.New(cfg.Store, controlSrv, cfg.AteletSPIFFEID, cfg.ActorIDCAs, cfg.ActorJWTIssuer, cfg.ActorJWTAuthorities, cfg.PreviewGates))
+	ateapi.RegisterWorkerServiceServer(mux, workerservice.New(cfg.Store, controlSrv, cfg.AteletSPIFFEID, cfg.ActorIDCAs, cfg.ActorJWTIssuer, cfg.ActorJWTAuthorities, cfg.PreviewGates, workerservice.WithCSIDriverCache(csiDriverCache)))
 
 	// Drive stored ActorTemplates through the golden actor flow.
 	templateReconciler, err := controlapi.NewActorTemplateReconciler(controlImpl, controlSrv, cfg.TemplateResyncInterval, cfg.TemplateReconcilerWorkers)

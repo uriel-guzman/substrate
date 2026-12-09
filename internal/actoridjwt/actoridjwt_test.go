@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestClaimsToWire_ClaimNamePerKind(t *testing.T) {
@@ -62,8 +64,8 @@ func TestClaimsToWire_ClaimNamePerKind(t *testing.T) {
 		if err := json.Unmarshal(raw[tc.wantClaim], &sub); err != nil {
 			t.Fatalf("kind %v: decode %q: %v", tc.kind, tc.wantClaim, err)
 		}
-		if want := (WireSubstrateClaims{Atespace: "team-a", ActorName: "my-actor", ActorUID: "3b9f1e77-2c4d-4a80-91be-6d5c8f0a7e21"}); sub != want {
-			t.Errorf("kind %v: %q = %+v, want %+v", tc.kind, tc.wantClaim, sub, want)
+		if diff := cmp.Diff(WireSubstrateClaims{Atespace: "team-a", ActorName: "my-actor", ActorUID: "3b9f1e77-2c4d-4a80-91be-6d5c8f0a7e21"}, sub); diff != "" {
+			t.Errorf("kind %v: %q mismatch (-want +got):\n%s", tc.kind, tc.wantClaim, diff)
 		}
 	}
 }
@@ -85,6 +87,51 @@ func TestClaimsToWire_NodeOnWorkerTokensOnly(t *testing.T) {
 	claims.Kind = KindActor
 	if _, err := ClaimsToWire(&claims); err == nil {
 		t.Error("ClaimsToWire accepted a node on an actor's own token")
+	}
+}
+
+func TestClaimsToWire_CSIClaimsOnWorkerTokensOnly(t *testing.T) {
+	claims := Claims{
+		Kind:      KindWorkerForActor,
+		Subject:   "x",
+		Audiences: []string{"fusionfs.storage.gke.io"},
+		Substrate: SubstrateClaims{
+			Atespace:  "team-a",
+			ActorName: "my-actor",
+			ActorUID:  "u",
+			Node:      "node-1",
+			CSIDriver: "fusionfs.storage.gke.io",
+			VolumeIDs: []string{"vol-1", "vol-2"},
+		},
+	}
+	wire, err := ClaimsToWire(&claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded WireClaims
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	want := &WireSubstrateClaims{
+		Atespace:  "team-a",
+		ActorName: "my-actor",
+		ActorUID:  "u",
+		Node:      "node-1",
+		CSIDriver: "fusionfs.storage.gke.io",
+		VolumeIDs: []string{"vol-1", "vol-2"},
+	}
+	if diff := cmp.Diff(want, decoded.WorkerForActor); diff != "" {
+		t.Errorf("decoded worker-for-actor claims mismatch (-want +got):\n%s", diff)
+	}
+
+	claims.Kind = KindActor
+	claims.Substrate.Node = ""
+	if _, err := ClaimsToWire(&claims); err == nil {
+		t.Error("ClaimsToWire accepted CSI claims on an actor's own token")
 	}
 }
 

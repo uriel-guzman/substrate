@@ -21,6 +21,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/api/objectstore/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/csidrivercache"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
 	"go.ate.dev/substrate/internal/localca"
@@ -48,6 +49,7 @@ type RPCService struct {
 	closed              bool
 	csiPluginGen        uint64
 	csiPlugins          map[string]*csiPluginEntry
+	csiDriverCache      *csidrivercache.Cache
 	objectStorePlugin   objectstore.ControlProviderClient
 	gates               *preview.Gates
 
@@ -80,6 +82,17 @@ type VolumePluginRegistry interface {
 // resolveSnapshotLocation.
 //
 // gates are ate-api-server's preview gates.
+// RPCServiceOption configures optional dependencies on RPCService.
+type RPCServiceOption func(*RPCService)
+
+// WithCSIDriverCache shares a CsiDriver cache with RPCService so CRUD mutations
+// invalidate cached entries on the local replica.
+func WithCSIDriverCache(cache *csidrivercache.Cache) RPCServiceOption {
+	return func(s *RPCService) {
+		s.csiDriverCache = cache
+	}
+}
+
 func NewRPCService(
 	persistence store.Interface,
 	workerCache *workercache.Cache,
@@ -93,6 +106,7 @@ func NewRPCService(
 	actorIDCAPool localca.Pool,
 	snapshotLocation string,
 	gates *preview.Gates,
+	opts ...RPCServiceOption,
 ) (*RPCService, *ServiceImpl) {
 	impl := newServiceImpl(persistence, gates)
 	impl.clusterSnapshotLocation = snapshotLocation
@@ -108,6 +122,9 @@ func NewRPCService(
 		actorIDJWTPool:      actorIDJWTPool,
 		gates:               gates,
 		actorIDCAPool:       actorIDCAPool,
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	s.actorWorkflow = NewActorWorkflow(impl, workerCache, dialer, instruments, egressGatewayAddress, s, objectStorePlugin, gates)
 	s.actorWorkflow.clusterSnapshotLocation = snapshotLocation

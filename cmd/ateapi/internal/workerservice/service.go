@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/csidrivercache"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/internal/localca"
 	"go.ate.dev/substrate/internal/localjwtauthority"
@@ -51,6 +52,8 @@ type Server struct {
 	actorJWTIssuer string
 	actorIDJWTPool localjwtauthority.Pool
 
+	csiDrivers *csidrivercache.Cache
+
 	gates *preview.Gates
 }
 
@@ -64,8 +67,19 @@ type actorControl interface {
 
 var _ ateapi.WorkerServiceServer = (*Server)(nil)
 
-func New(store store.Interface, control actorControl, ateletSPIFFEID string, actorIDCAPool localca.Pool, actorJWTIssuer string, actorIDJWTPool localjwtauthority.Pool, gates *preview.Gates) *Server {
-	return &Server{
+// Option configures optional dependencies on Server.
+type Option func(*Server)
+
+// WithCSIDriverCache provides a shared CsiDriver cache instead of creating a
+// server-private one.
+func WithCSIDriverCache(cache *csidrivercache.Cache) Option {
+	return func(s *Server) {
+		s.csiDrivers = cache
+	}
+}
+
+func New(store store.Interface, control actorControl, ateletSPIFFEID string, actorIDCAPool localca.Pool, actorJWTIssuer string, actorIDJWTPool localjwtauthority.Pool, gates *preview.Gates, opts ...Option) *Server {
+	s := &Server{
 		store:          store,
 		control:        control,
 		ateletSPIFFEID: ateletSPIFFEID,
@@ -74,4 +88,11 @@ func New(store store.Interface, control actorControl, ateletSPIFFEID string, act
 		actorIDJWTPool: actorIDJWTPool,
 		gates:          gates,
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	if s.csiDrivers == nil {
+		s.csiDrivers = csidrivercache.New(store, csidrivercache.DefaultTTL)
+	}
+	return s
 }

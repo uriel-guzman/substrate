@@ -68,7 +68,7 @@ type RefreshingPool struct {
 	stateFile string
 
 	// lock covers nextLoad and pool
-	lock     sync.Mutex
+	lock     sync.RWMutex
 	nextLoad time.Time
 	pool     *ConcretePool
 }
@@ -87,7 +87,28 @@ func NewRefreshingPool(stateFile string) (*RefreshingPool, error) {
 	return rp, nil
 }
 
-// refreshIfNecessary must be called under p.lock
+// currentPool returns the cached ConcretePool under a shared read lock when
+// fresh, falling back to an exclusive write lock only when the state file needs
+// to be reloaded. ConcretePool is immutable once unmarshaled, so callers use it
+// safely without holding the lock across signing.
+func (p *RefreshingPool) currentPool() (*ConcretePool, error) {
+	p.lock.RLock()
+	if p.pool != nil && time.Now().Before(p.nextLoad) {
+		pool := p.pool
+		p.lock.RUnlock()
+		return pool, nil
+	}
+	p.lock.RUnlock()
+
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	if err := p.refreshIfNecessary(); err != nil {
+		return nil, fmt.Errorf("while refreshing pool: %w", err)
+	}
+	return p.pool, nil
+}
+
+// refreshIfNecessary must be called under p.lock.Lock()
 func (p *RefreshingPool) refreshIfNecessary() error {
 	if p.pool != nil && time.Now().Before(p.nextLoad) {
 		return nil
@@ -110,21 +131,19 @@ func (p *RefreshingPool) refreshIfNecessary() error {
 }
 
 func (p *RefreshingPool) SignJWT(claims *actoridjwt.Claims) (string, error) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-	if err := p.refreshIfNecessary(); err != nil {
-		return "", fmt.Errorf("while refreshing pool: %w", err)
+	pool, err := p.currentPool()
+	if err != nil {
+		return "", err
 	}
-	return p.pool.SignJWT(claims)
+	return pool.SignJWT(claims)
 }
 
 func (p *RefreshingPool) VerificationKeys() ([]*VerificationKey, error) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-	if err := p.refreshIfNecessary(); err != nil {
-		return nil, fmt.Errorf("while refreshing pool: %w", err)
+	pool, err := p.currentPool()
+	if err != nil {
+		return nil, err
 	}
-	return p.pool.VerificationKeys()
+	return pool.VerificationKeys()
 }
 
 type ConcretePool struct {
