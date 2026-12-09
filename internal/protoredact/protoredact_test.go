@@ -457,6 +457,7 @@ func TestSecretLikeFieldsAreLabeled(t *testing.T) {
 		"tokenexchange.TokenCacheKey.requested_token_type":                       "RFC 8693 token type identifier, not a token",
 		"substrate.ateapi.v1.ClientCertificateSource.credential_provider_bundle": "credential source, not a credential",
 		"substrate.ateapi.v1.ClientCertificateProviderBundle.credential_uri":     "ate-secret:// reference to a credential, not the value",
+		"substrate.ateapi.v1.CsiDriver.actor_token":                              "CsiDriverActorTokenConfig: audience configuration for minting, not a token",
 	}
 	forEachField(func(fd protoreflect.FieldDescriptor) {
 		if !secretLikeName.MatchString(string(fd.Name())) || isDebugRedact(fd) {

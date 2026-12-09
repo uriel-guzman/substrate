@@ -3829,6 +3829,38 @@ func runCSIDriverContractTests(t *testing.T, setup func(t *testing.T) store.Inte
 		if _, err := s.CreateCSIDriver(ctx, newTestCSIDriver("csi-nfs-2", "nfs.csi.k8s.io")); !errors.Is(err, store.ErrDriverNameAlreadyExists) || !errors.Is(err, store.ErrFailedPrecondition) {
 			t.Errorf("duplicate driver_name = %v, want ErrDriverNameAlreadyExists (wrapping ErrFailedPrecondition)", err)
 		}
+
+		// Presence of an empty actor_token message must survive storage round-trip,
+		// and two drivers may share the same explicit actor_token audience.
+		emptyToken := newTestCSIDriver("csi-empty-token", "empty-token.csi.example.com")
+		emptyToken.ActorToken = &ateapi.CsiDriverActorTokenConfig{}
+		createdEmpty, err := s.CreateCSIDriver(ctx, emptyToken)
+		if err != nil {
+			t.Fatalf("CreateCSIDriver(empty actor_token) failed: %v", err)
+		}
+		if createdEmpty.GetActorToken() == nil {
+			t.Fatal("CreateCSIDriver dropped empty actor_token message")
+		}
+		gotEmpty, err := s.GetCSIDriverByDriverName(ctx, "empty-token.csi.example.com")
+		if err != nil || gotEmpty.GetActorToken() == nil || !proto.Equal(createdEmpty, gotEmpty) {
+			t.Fatalf("GetCSIDriverByDriverName(empty actor_token) = (%v, %v), want %v", gotEmpty, err, createdEmpty)
+		}
+
+		for _, item := range []struct{ name, driver string }{
+			{"csi-sts-a", "a.sts.csi.example.com"},
+			{"csi-sts-b", "b.sts.csi.example.com"},
+		} {
+			d := newTestCSIDriver(item.name, item.driver)
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Audience: "api://AzureADTokenExchange"}
+			createdSTS, err := s.CreateCSIDriver(ctx, d)
+			if err != nil {
+				t.Fatalf("CreateCSIDriver(%s) failed: %v", item.name, err)
+			}
+			gotSTS, err := s.GetCSIDriverByDriverName(ctx, item.driver)
+			if err != nil || !proto.Equal(createdSTS, gotSTS) {
+				t.Fatalf("GetCSIDriverByDriverName(%s) = (%v, %v), want %v", item.driver, gotSTS, err, createdSTS)
+			}
+		}
 	})
 
 	t.Run("ListCSIDrivers_PaginationAndTokens", func(t *testing.T) {
