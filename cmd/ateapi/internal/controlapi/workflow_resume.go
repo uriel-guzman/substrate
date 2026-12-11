@@ -763,6 +763,31 @@ func checkVolumesAttachable(volumes []actorVolume) error {
 	return nil
 }
 
+// attachActorTokenAudiences populates actorTokenAudience on each provisioned
+// volume from the cached CsiDriver so atelet knows whether to mint and refresh
+// a per-actor worker JWT without querying the control plane for CsiDriver config.
+func (w *ActorWorkflow) attachActorTokenAudiences(ctx context.Context, volumes []actorVolume) ([]actorVolume, error) {
+	if w.csiDriverCache == nil || len(volumes) == 0 {
+		return volumes, nil
+	}
+	out := slices.Clone(volumes)
+	for i := range out {
+		driverName := out[i].csi.GetDriverName()
+		if driverName == "" {
+			continue
+		}
+		driver, err := w.csiDriverCache.GetByDriverName(ctx, driverName)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve CsiDriver %q for actor token audience: %w", driverName, err)
+		}
+		out[i].actorTokenAudience = resources.CSIDriverActorTokenAudience(driver)
+	}
+	return out, nil
+}
+
 // ensureAteletRestored brings the workload up on the assigned worker:
 // restoring snapshotToResume, or cold-booting from the template spec when the
 // actor has no snapshot. Each call starts a new activation, including when a
@@ -783,6 +808,10 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 	}
 	client := ateletpb.NewAteletClient(ateletConn)
 
+	volumes, err = w.attachActorTokenAudiences(ctx, volumes)
+	if err != nil {
+		return tele, 0, "", err
+	}
 	workloadSpec, err := workloadSpecFromActorTemplate(actorTemplate, volumes, volumePublishContexts)
 	if err != nil {
 		return tele, 0, "", err

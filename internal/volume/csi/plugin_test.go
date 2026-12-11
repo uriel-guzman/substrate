@@ -1139,3 +1139,107 @@ func TestPlugin_CloseAndNewCSIControllerPlugin(t *testing.T) {
 		t.Fatal("DriverName() after Close() succeeded, want error")
 	}
 }
+
+func TestPlugin_MountAndRepublishActorJWTSecrets(t *testing.T) {
+	for _, supportsStaging := range []bool{true, false} {
+		t.Run(fmt.Sprintf("supportsStaging=%t", supportsStaging), func(t *testing.T) {
+			var stageCalls []*csi.NodeStageVolumeRequest
+			var publishCalls []*csi.NodePublishVolumeRequest
+			driver := &mockCSIDriver{
+				nodeGetCapabilitiesFunc: func(context.Context, *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
+					if !supportsStaging {
+						return &csi.NodeGetCapabilitiesResponse{}, nil
+					}
+					return &csi.NodeGetCapabilitiesResponse{
+						Capabilities: []*csi.NodeServiceCapability{{
+							Type: &csi.NodeServiceCapability_Rpc{
+								Rpc: &csi.NodeServiceCapability_RPC{
+									Type: csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME,
+								},
+							},
+						}},
+					}, nil
+				},
+				nodeStageVolumeFunc: func(_ context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
+					stageCalls = append(stageCalls, req)
+					return &csi.NodeStageVolumeResponse{}, nil
+				},
+				nodePublishVolumeFunc: func(_ context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+					publishCalls = append(publishCalls, req)
+					return &csi.NodePublishVolumeResponse{}, nil
+				},
+			}
+			endpoint, cleanup := startMockCSIDriver(t, driver)
+			defer cleanup()
+
+			plugin, err := dialCSIPlugin(t.Context(), endpoint, nil, mockDriverName, false)
+			if err != nil {
+				t.Fatalf("dialCSIPlugin: %v", err)
+			}
+			defer plugin.Close()
+			plugin.stagingDirPrefix = t.TempDir()
+			if !supportsStaging {
+				// Empty capabilities defaults to assuming staging; explicitly disable it.
+				plugin.disableNodeCap(csi.NodeServiceCapability_RPC_STAGE_UNSTAGE_VOLUME)
+			}
+
+			baseReq := volume.MountVolumeRequest{
+				VolumeID:       "vol-raw-1",
+				TargetPath:     filepath.Join(t.TempDir(), "target"),
+				VolumeContext:  map[string]string{"bucket": "b"},
+				PublishContext: map[string]string{"attach": "a"},
+				MountOptions:   []string{"ro"},
+				ActorJWT:       "jwt-initial",
+			}
+			if err := plugin.MountVolume(t.Context(), baseReq); err != nil {
+				t.Fatalf("MountVolume: %v", err)
+			}
+			wantStageCalls := 0
+			if supportsStaging {
+				wantStageCalls = 1
+			}
+			if len(stageCalls) != wantStageCalls {
+				t.Fatalf("NodeStageVolume calls = %d, want %d", len(stageCalls), wantStageCalls)
+			}
+			if supportsStaging && len(stageCalls[0].GetSecrets()) != 0 {
+				t.Errorf("NodeStageVolume unexpectedly received secrets: %v", stageCalls[0].GetSecrets())
+			}
+			if len(publishCalls) != 1 {
+				t.Fatalf("NodePublishVolume calls = %d, want 1", len(publishCalls))
+			}
+			if diff := cmp.Diff(map[string]string{ActorJWTSecretKey: "jwt-initial"}, publishCalls[0].GetSecrets()); diff != "" {
+				t.Errorf("MountVolume NodePublishVolume secrets mismatch (-want +got):\n%s", diff)
+			}
+
+			// RepublishVolume must skip NodeStageVolume and deliver the rotated JWT
+			// with the same StagingTargetPath.
+			republishReq := baseReq
+			republishReq.ActorJWT = "jwt-refreshed"
+			if err := plugin.RepublishVolume(t.Context(), republishReq); err != nil {
+				t.Fatalf("RepublishVolume: %v", err)
+			}
+			if len(stageCalls) != wantStageCalls {
+				t.Errorf("RepublishVolume called NodeStageVolume: calls = %d, want %d", len(stageCalls), wantStageCalls)
+			}
+			if len(publishCalls) != 2 {
+				t.Fatalf("NodePublishVolume calls after RepublishVolume = %d, want 2", len(publishCalls))
+			}
+			if diff := cmp.Diff(map[string]string{ActorJWTSecretKey: "jwt-refreshed"}, publishCalls[1].GetSecrets()); diff != "" {
+				t.Errorf("RepublishVolume secrets mismatch (-want +got):\n%s", diff)
+			}
+			if publishCalls[1].GetStagingTargetPath() != publishCalls[0].GetStagingTargetPath() {
+				t.Errorf("RepublishVolume staging_target_path = %q, want %q", publishCalls[1].GetStagingTargetPath(), publishCalls[0].GetStagingTargetPath())
+			}
+
+			// Mounting without ActorJWT omits Secrets completely.
+			noTokenReq := baseReq
+			noTokenReq.ActorJWT = ""
+			if err := plugin.MountVolume(t.Context(), noTokenReq); err != nil {
+				t.Fatalf("MountVolume(no token): %v", err)
+			}
+			if len(publishCalls[2].GetSecrets()) != 0 {
+				t.Errorf("MountVolume without ActorJWT sent secrets: %v", publishCalls[2].GetSecrets())
+			}
+		})
+	}
+}

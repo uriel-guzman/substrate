@@ -15,11 +15,14 @@
 package controlapi
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/csidrivercache"
+	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -415,11 +418,13 @@ func TestAppendExternalVolumes(t *testing.T) {
 	}}
 
 	for _, tt := range []struct {
-		name                  string
-		mountOptions          []string
-		volumePublishContexts map[string]map[string]string
-		wantPublishCtx        map[string]string
-		wantMountOptions      []string
+		name                   string
+		mountOptions           []string
+		actorTokenAudience     string
+		volumePublishContexts  map[string]map[string]string
+		wantPublishCtx         map[string]string
+		wantMountOptions       []string
+		wantActorTokenAudience string
 	}{
 		{
 			name:                  "with attachment metadata",
@@ -434,11 +439,17 @@ func TestAppendExternalVolumes(t *testing.T) {
 			mountOptions:     []string{"nfsvers=4.1", "noatime"},
 			wantMountOptions: []string{"nfsvers=4.1", "noatime"},
 		},
+		{
+			name:                   "with actor token audience",
+			actorTokenAudience:     "api://AzureADTokenExchange",
+			wantActorTokenAudience: "api://AzureADTokenExchange",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			testVols := []actorVolume{{
-				name: volumes[0].name,
-				csi:  proto.CloneOf(volumes[0].csi),
+				name:               volumes[0].name,
+				csi:                proto.CloneOf(volumes[0].csi),
+				actorTokenAudience: tt.actorTokenAudience,
 			}}
 			testVols[0].csi.MountOptions = tt.mountOptions
 			workloadSpec := &ateletpb.WorkloadSpec{}
@@ -451,11 +462,12 @@ func TestAppendExternalVolumes(t *testing.T) {
 					{
 						Name: "vol-1",
 						External: &ateletpb.ExternalVolumeSource{
-							StorageVolumeId: "vol-gce-pd-123",
-							DriverName:      "pd-standard",
-							VolumeContext:   map[string]string{"foo": "bar"},
-							PublishContext:  tt.wantPublishCtx,
-							MountOptions:    tt.wantMountOptions,
+							StorageVolumeId:    "vol-gce-pd-123",
+							DriverName:         "pd-standard",
+							VolumeContext:      map[string]string{"foo": "bar"},
+							PublishContext:     tt.wantPublishCtx,
+							MountOptions:       tt.wantMountOptions,
+							ActorTokenAudience: tt.wantActorTokenAudience,
 						},
 					},
 				},
@@ -658,5 +670,68 @@ func TestWorkloadSpecFromActorTemplatePropagatesResources(t *testing.T) {
 	}
 	if r := got.GetContainers()[1].GetResources(); r != nil {
 		t.Errorf("unlimited container Resources = %v, want nil", r)
+	}
+}
+
+type fakeCSIDriverGetter struct {
+	drivers map[string]*ateapi.CsiDriver
+	calls   int
+}
+
+func (f *fakeCSIDriverGetter) GetCSIDriverByDriverName(_ context.Context, driverName string) (*ateapi.CsiDriver, error) {
+	f.calls++
+	drv, ok := f.drivers[driverName]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return proto.CloneOf(drv), nil
+}
+
+func TestAttachActorTokenAudiences(t *testing.T) {
+	getter := &fakeCSIDriverGetter{
+		drivers: map[string]*ateapi.CsiDriver{
+			"default.csi.example.com": {
+				DriverName: "default.csi.example.com",
+				ActorToken: &ateapi.CsiDriverActorTokenConfig{},
+			},
+			"sts.csi.example.com": {
+				DriverName: "sts.csi.example.com",
+				ActorToken: &ateapi.CsiDriverActorTokenConfig{Audience: "api://AzureADTokenExchange"},
+			},
+			"plain.csi.example.com": {
+				DriverName: "plain.csi.example.com",
+			},
+		},
+	}
+	wf := &ActorWorkflow{csiDriverCache: csidrivercache.New(getter, csidrivercache.DefaultTTL)}
+
+	in := []actorVolume{
+		{name: "v1", csi: &ateapi.CsiVolumeStatus{VolumeId: "id-1", DriverName: "default.csi.example.com"}},
+		{name: "v2", csi: &ateapi.CsiVolumeStatus{VolumeId: "id-2", DriverName: "default.csi.example.com"}},
+		{name: "v3", csi: &ateapi.CsiVolumeStatus{VolumeId: "id-3", DriverName: "sts.csi.example.com"}},
+		{name: "v4", csi: &ateapi.CsiVolumeStatus{VolumeId: "id-4", DriverName: "plain.csi.example.com"}},
+		{name: "v5", csi: &ateapi.CsiVolumeStatus{VolumeId: "id-5", DriverName: "missing.csi.example.com"}},
+	}
+
+	got, err := wf.attachActorTokenAudiences(t.Context(), in)
+	if err != nil {
+		t.Fatalf("attachActorTokenAudiences: %v", err)
+	}
+
+	wantAudiences := []string{
+		"default.csi.example.com",
+		"default.csi.example.com",
+		"api://AzureADTokenExchange",
+		"",
+		"",
+	}
+	for i, want := range wantAudiences {
+		if got[i].actorTokenAudience != want {
+			t.Errorf("volume %s actorTokenAudience = %q, want %q", got[i].name, got[i].actorTokenAudience, want)
+		}
+	}
+	// v1 and v2 share default.csi.example.com so the cache should hit once (4 total fetches for 4 unique drivers).
+	if getter.calls != 4 {
+		t.Errorf("getter.calls = %d, want 4", getter.calls)
 	}
 }
