@@ -21,6 +21,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/resources"
 	"k8s.io/apimachinery/pkg/api/operation"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -55,6 +56,19 @@ func ValidateCustom_UpdateCsiDriverRequest_CsiDriver(ctx context.Context, op ope
 		return nil // handled by DV
 	}
 	return Validate_ResourceMetadata(ctx, op, fldPath.Child("metadata"), driver.Metadata, nil)
+}
+
+func ValidateCustom_CsiDriver(_ context.Context, _ operation.Operation, fldPath *field.Path, driver, _ *ateapi.CsiDriver) field.ErrorList {
+	if driver == nil || driver.GetActorToken() == nil || driver.GetActorToken().GetAudience() != "" {
+		return nil
+	}
+	// Empty actor_token.audience defaults to driver_name; reject it if that
+	// collides with the reserved object-store plugin audience.
+	return resources.ValidateCSIActorTokenAudience(fldPath.Child("actor_token", "audience"), driver.GetDriverName())
+}
+
+func ValidateCustom_CsiDriverActorTokenConfig_Audience(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
+	return resources.ValidateCSIActorTokenAudience(fldPath, *value)
 }
 
 func ValidateCustom_CsiDriverEndpoint_Host(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {

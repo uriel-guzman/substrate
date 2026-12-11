@@ -351,8 +351,71 @@ func TestUpdateCSIDriver(t *testing.T) {
 		t.Errorf("UpdateCsiDriver bad tls = %v, want InvalidArgument", err)
 	}
 
+	enableActorToken := proto.CloneOf(cleared)
+	enableActorToken.ActorToken = &ateapi.CsiDriverActorTokenConfig{}
+	if _, err := h.Control.UpdateCsiDriver(t.Context(), &ateapi.UpdateCsiDriverRequest{CsiDriver: enableActorToken}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("UpdateCsiDriver enabling immutable actor_token = %v, want InvalidArgument", err)
+	}
+
 	if _, err := h.ControlWithoutPreview().UpdateCsiDriver(t.Context(), &ateapi.UpdateCsiDriverRequest{CsiDriver: proto.CloneOf(cleared)}); status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("UpdateCsiDriver without preview = %v, want FailedPrecondition", err)
+	}
+}
+
+// Creating CsiDrivers with empty or explicit actor_token preserves actor_token
+// across Get and mutable Updates, allows two drivers to share an audience, and
+// rejects mutating or clearing actor_token on Update.
+func TestCSIDriver_ActorToken(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t, harness.WithPreviewClient())
+
+	in := newCSIDriver("csi-empty-token", "empty.csi.example.com")
+	in.ActorToken = &ateapi.CsiDriverActorTokenConfig{}
+	created, err := h.Control.CreateCsiDriver(t.Context(), &ateapi.CreateCsiDriverRequest{CsiDriver: in})
+	if err != nil {
+		t.Fatalf("CreateCsiDriver(empty actor_token): %v", err)
+	}
+	if created.GetActorToken() == nil {
+		t.Fatal("created CsiDriver dropped empty actor_token")
+	}
+
+	// Mutable fields can be updated while keeping empty actor_token unchanged.
+	updReq := proto.CloneOf(created)
+	updReq.ControllerEndpoint = &ateapi.CsiDriverEndpoint{Host: "10.0.0.9", Port: 9000}
+	updated, err := h.Control.UpdateCsiDriver(t.Context(), &ateapi.UpdateCsiDriverRequest{CsiDriver: updReq})
+	if err != nil {
+		t.Fatalf("UpdateCsiDriver with unchanged empty actor_token: %v", err)
+	}
+	if updated.GetActorToken() == nil || updated.GetMetadata().GetVersion() != 2 {
+		t.Errorf("updated = %v, want version 2 with non-nil empty actor_token", updated)
+	}
+
+	// Clearing or changing actor_token fails with InvalidArgument.
+	clearToken := proto.CloneOf(updated)
+	clearToken.ActorToken = nil
+	if _, err := h.Control.UpdateCsiDriver(t.Context(), &ateapi.UpdateCsiDriverRequest{CsiDriver: clearToken}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("UpdateCsiDriver clearing actor_token = %v, want InvalidArgument", err)
+	}
+	changeAud := proto.CloneOf(updated)
+	changeAud.ActorToken = &ateapi.CsiDriverActorTokenConfig{Audience: "https://sts.example.com"}
+	if _, err := h.Control.UpdateCsiDriver(t.Context(), &ateapi.UpdateCsiDriverRequest{CsiDriver: changeAud}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("UpdateCsiDriver setting actor_token.audience = %v, want InvalidArgument", err)
+	}
+
+	// Two drivers may share the same explicit actor_token.audience.
+	for _, item := range []struct{ name, driver string }{
+		{"csi-sts-1", "one.sts.example.com"},
+		{"csi-sts-2", "two.sts.example.com"},
+	} {
+		d := newCSIDriver(item.name, item.driver)
+		d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Audience: "api://AzureADTokenExchange"}
+		got, err := h.Control.CreateCsiDriver(t.Context(), &ateapi.CreateCsiDriverRequest{CsiDriver: d})
+		if err != nil {
+			t.Fatalf("CreateCsiDriver(%s): %v", item.name, err)
+		}
+		if got.GetActorToken().GetAudience() != "api://AzureADTokenExchange" {
+			t.Errorf("%s audience = %q, want api://AzureADTokenExchange", item.name, got.GetActorToken().GetAudience())
+		}
 	}
 }
 
@@ -507,6 +570,26 @@ func TestCSIDriver_ValidationError(t *testing.T) {
 				return err
 			},
 			wantContains: "server_name: Required value",
+		},
+		{
+			name: "reserved objectstore audience on create",
+			call: func() error {
+				bad := newCSIDriver("csi-nfs", "nfs.csi.k8s.io")
+				bad.ActorToken = &ateapi.CsiDriverActorTokenConfig{Audience: "objectstore-plugin.ate.dev"}
+				_, err := h.Control.CreateCsiDriver(t.Context(), &ateapi.CreateCsiDriverRequest{CsiDriver: bad})
+				return err
+			},
+			wantContains: "actor_token.audience: Invalid value",
+		},
+		{
+			name: "control character in actor_token audience on create",
+			call: func() error {
+				bad := newCSIDriver("csi-nfs", "nfs.csi.k8s.io")
+				bad.ActorToken = &ateapi.CsiDriverActorTokenConfig{Audience: "bad\naudience"}
+				_, err := h.Control.CreateCsiDriver(t.Context(), &ateapi.CreateCsiDriverRequest{CsiDriver: bad})
+				return err
+			},
+			wantContains: "actor_token.audience: Invalid value",
 		},
 		{
 			name: "missing ref on get",

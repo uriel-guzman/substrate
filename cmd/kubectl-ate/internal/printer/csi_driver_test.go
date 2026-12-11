@@ -39,15 +39,23 @@ func TestPrintCSIDrivers(t *testing.T) {
 		Metadata:           &ateapi.ResourceMetadata{Name: "csi-pd", CreateTime: timestamppb.New(now.Add(-5 * time.Hour))},
 		DriverName:         "pd.csi.storage.gke.io",
 		ControllerEndpoint: &ateapi.CsiDriverEndpoint{Host: "::1", Port: 9000},
+		ActorToken:         &ateapi.CsiDriverActorTokenConfig{},
+	}
+	csiSTS := &ateapi.CsiDriver{
+		Metadata:           &ateapi.ResourceMetadata{Name: "csi-sts", CreateTime: timestamppb.New(now.Add(-2 * time.Hour))},
+		DriverName:         "sts.csi.example.com",
+		ControllerEndpoint: &ateapi.CsiDriverEndpoint{Host: "10.0.0.5", Port: 9000},
+		ActorToken:         &ateapi.CsiDriverActorTokenConfig{Audience: "api://AzureADTokenExchange"},
 	}
 
 	var buf bytes.Buffer
-	if err := PrintCSIDriversTo(&buf, []*ateapi.CsiDriver{csiPD, csiNFS}, "table"); err != nil {
+	if err := PrintCSIDriversTo(&buf, []*ateapi.CsiDriver{csiSTS, csiPD, csiNFS}, "table"); err != nil {
 		t.Fatalf("PrintCSIDriversTo(table) error = %v", err)
 	}
-	wantTable := "NAME      DRIVER                  CONTROLLER-ENDPOINT             TLS                   AGE\n" +
-		"csi-nfs   nfs.csi.k8s.io          csi-nfs.kube-system.svc:50052   mtls (pod-identity)   10m\n" +
-		"csi-pd    pd.csi.storage.gke.io   [::1]:9000                      disabled              5h\n"
+	wantTable := "NAME      DRIVER                  CONTROLLER-ENDPOINT             TLS                   ACTOR-TOKEN                  AGE\n" +
+		"csi-nfs   nfs.csi.k8s.io          csi-nfs.kube-system.svc:50052   mtls (pod-identity)   disabled                     10m\n" +
+		"csi-pd    pd.csi.storage.gke.io   [::1]:9000                      disabled              pd.csi.storage.gke.io        5h\n" +
+		"csi-sts   sts.csi.example.com     10.0.0.5:9000                   disabled              api://AzureADTokenExchange   120m\n"
 	if diff := cmp.Diff(wantTable, buf.String()); diff != "" {
 		t.Errorf("table mismatch (-want +got):\n%s", diff)
 	}
@@ -62,7 +70,7 @@ func TestPrintCSIDrivers(t *testing.T) {
 		{name: "list yaml", format: "yaml", wantSub: []string{"csiDrivers:", "driverName: nfs.csi.k8s.io"}},
 		{name: "single json bare object", single: true, format: "json", wantSub: []string{`"driverName": "nfs.csi.k8s.io"`, `"uid": "u-1"`}},
 		{name: "single yaml bare object", single: true, format: "yaml", wantSub: []string{"driverName: nfs.csi.k8s.io", "uid: u-1", `version: "1"`}},
-		{name: "single table", single: true, format: "table", wantSub: []string{"NAME", "csi-nfs   nfs.csi.k8s.io   csi-nfs.kube-system.svc:50052   mtls (pod-identity)   10m"}},
+		{name: "single table", single: true, format: "table", wantSub: []string{"NAME", "ACTOR-TOKEN", "csi-nfs   nfs.csi.k8s.io   csi-nfs.kube-system.svc:50052   mtls (pod-identity)   disabled      10m"}},
 		{name: "unsupported list format", format: "xml", wantErr: true},
 		{name: "unsupported single format", single: true, format: "xml", wantErr: true},
 	} {

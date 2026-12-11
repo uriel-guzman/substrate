@@ -2075,6 +2075,8 @@ message CsiExternalVolumeClass {
 // Controller service. Worker nodes connect to the CSI Node service at the
 // standard Substrate socket path. Global-scoped: metadata.atespace must be
 // empty.
+//
+// +k8s:customValidation # effective actor_token audience must not be "objectstore-plugin.ate.dev"
 message CsiDriver {
   option (resource) = {
     scope : SCOPE_GLOBAL
@@ -2107,6 +2109,27 @@ message CsiDriver {
   //
   // +k8s:optional
   CsiDriverTlsConfig tls = 4;
+
+  // actor_token opts this CSI driver into per-actor worker JWT minting and
+  // automatic pre-expiry refresh. Presence (even an empty message) enables
+  // both; omit to disable. Immutable once created.
+  //
+  // +k8s:optional
+  // +k8s:immutable
+  CsiDriverActorTokenConfig actor_token = 5;
+}
+
+// CsiDriverActorTokenConfig configures per-actor worker JWT minting for a CSI
+// driver.
+message CsiDriverActorTokenConfig {
+  // audience is the JWT aud claim minted for this driver. When empty, defaults
+  // to CsiDriver.driver_name. Must not be "objectstore-plugin.ate.dev" or
+  // contain control characters. Does not need to be unique across CsiDrivers.
+  //
+  // +k8s:optional
+  // +k8s:maxLength=512
+  // +k8s:customValidation # not "objectstore-plugin.ate.dev"; no control characters
+  string audience = 1;
 }
 
 // CsiDriverEndpoint identifies the network address of a CSI Controller service.
@@ -3757,6 +3780,16 @@ message MintWorkerActorJwtRequest {
   // +k8s:eachVal=+k8s:minLength=1
   // +k8s:eachVal=+k8s:maxLength=512 # audiences are caller-defined URIs; bound only
   repeated string audiences = 3;
+
+  // csi_driver_name identifies the CSI driver this JWT is minted for. When set,
+  // ate-api-server checks that the registered CsiDriver configures actor_token,
+  // requires audiences to contain only that driver's effective audience, and
+  // stamps csiDriver and volumeIds in the worker-for-actor.ate.dev claim.
+  //
+  // +k8s:optional
+  // +k8s:maxLength=63
+  // +k8s:format=k8s-long-name
+  string csi_driver_name = 4;
 }
 
 // Response message for MintWorkerActorJwt.
@@ -3768,7 +3801,8 @@ message MintWorkerActorJwtResponse {
   // * sub: `worker-for-actor/<atespace>/<name>`.
   // * `worker-for-actor.ate.dev`: A JSON object with the actor's `atespace`,
   //   `actorName`, and `actorUID`, and the `node` the token was minted for,
-  //   the one hosting the actor at that moment. A relying party refuses the
+  //   the one hosting the actor at that moment. When minted for a CSI driver,
+  //   also carries `csiDriver` and `volumeIds`. A relying party refuses the
   //   token once the actor has left that node.
   //
   // A relying party that trusts actor JWTs must not accept this token as the

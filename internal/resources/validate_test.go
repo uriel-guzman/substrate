@@ -695,6 +695,50 @@ func TestValidateMountOptions(t *testing.T) {
 	}
 }
 
+func TestValidateCSIActorTokenAudience(t *testing.T) {
+	path := field.NewPath("actor_token", "audience")
+	tests := []struct {
+		name     string
+		audience string
+		want     field.ErrorList
+	}{
+		{name: "empty"},
+		{name: "driver name", audience: "fusionfs.storage.gke.io"},
+		{name: "sts audience", audience: "api://AzureADTokenExchange"},
+		{name: "https uri", audience: "https://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr"},
+		{name: "reserved objectstore audience", audience: ObjectStorePluginAudience, want: field.ErrorList{field.Invalid(path, nil, "")}},
+		{name: "NUL byte", audience: "aud\x00x", want: field.ErrorList{field.Invalid(path, nil, "")}},
+		{name: "newline", audience: "aud\nx", want: field.ErrorList{field.Invalid(path, nil, "")}},
+		{name: "tab", audience: "aud\tx", want: field.ErrorList{field.Invalid(path, nil, "")}},
+		{name: "DEL control char", audience: "aud\x7f", want: field.ErrorList{field.Invalid(path, nil, "")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			field.ErrorMatcher{}.ByType().ByField().Test(t, tt.want, ValidateCSIActorTokenAudience(path, tt.audience))
+		})
+	}
+}
+
+func TestCSIDriverActorTokenAudience(t *testing.T) {
+	tests := []struct {
+		name   string
+		driver *ateapi.CsiDriver
+		want   string
+	}{
+		{name: "nil driver"},
+		{name: "actor_token omitted", driver: &ateapi.CsiDriver{DriverName: "nfs.csi.k8s.io"}},
+		{name: "empty actor_token defaults to driver_name", driver: &ateapi.CsiDriver{DriverName: "fusionfs.storage.gke.io", ActorToken: &ateapi.CsiDriverActorTokenConfig{}}, want: "fusionfs.storage.gke.io"},
+		{name: "explicit audience", driver: &ateapi.CsiDriver{DriverName: "fusionfs.storage.gke.io", ActorToken: &ateapi.CsiDriverActorTokenConfig{Audience: "api://AzureADTokenExchange"}}, want: "api://AzureADTokenExchange"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := CSIDriverActorTokenAudience(tt.driver); got != tt.want {
+				t.Errorf("CSIDriverActorTokenAudience() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestValidateHostPort(t *testing.T) {
 	runStringRule(t, ValidateHostPort, []stringRuleCase{
 		{name: "empty is left to presence tags", value: ""},
