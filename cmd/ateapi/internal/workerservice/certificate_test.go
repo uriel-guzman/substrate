@@ -37,8 +37,11 @@ import (
 
 type fakeActorStore struct {
 	store.Interface
-	actors  map[resources.ActorRef]*ateapi.Actor
-	workers map[string]*ateapi.Worker
+	actors          map[resources.ActorRef]*ateapi.Actor
+	workers         map[string]*ateapi.Worker
+	csiDrivers      map[string]*ateapi.CsiDriver
+	externalVolumes map[resources.ExternalVolumeRef]*ateapi.ExternalVolume
+	csiDriverGets   int
 }
 
 func (f *fakeActorStore) GetWorker(_ context.Context, name string) (*ateapi.Worker, error) {
@@ -55,6 +58,23 @@ func (f *fakeActorStore) GetActor(_ context.Context, actorRef resources.ActorRef
 		return nil, store.ErrNotFound
 	}
 	return a, nil
+}
+
+func (f *fakeActorStore) GetCSIDriverByDriverName(_ context.Context, driverName string) (*ateapi.CsiDriver, error) {
+	f.csiDriverGets++
+	d, ok := f.csiDrivers[driverName]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return d, nil
+}
+
+func (f *fakeActorStore) GetExternalVolume(_ context.Context, volumeRef resources.ExternalVolumeRef) (*ateapi.ExternalVolume, error) {
+	v, ok := f.externalVolumes[volumeRef]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return v, nil
 }
 
 func newFakeStoreWithActor(atespace, name, uid string) (*fakeActorStore, *ateapi.Actor) {
@@ -81,6 +101,8 @@ func newFakeStoreWithActor(atespace, name, uid string) (*fakeActorStore, *ateapi
 		workers: map[string]*ateapi.Worker{
 			"worker-1": {Metadata: &ateapi.ResourceMetadata{Name: "worker-1"}, NodeName: "node-1"},
 		},
+		csiDrivers:      map[string]*ateapi.CsiDriver{},
+		externalVolumes: map[resources.ExternalVolumeRef]*ateapi.ExternalVolume{},
 	}, actor
 }
 

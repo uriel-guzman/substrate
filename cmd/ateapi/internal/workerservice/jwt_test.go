@@ -24,12 +24,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/ateletauth/ateletauthtest"
 	"go.ate.dev/substrate/internal/actoridjwt"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/localjwtauthority"
 	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/grpc/codes"
 )
 
@@ -96,8 +98,8 @@ func TestMintWorkerActorJwt(t *testing.T) {
 	if !ok || kind != actoridjwt.KindWorkerForActor {
 		t.Fatalf("token kind = %v (ok %v), want KindWorkerForActor under worker-for-actor.ate.dev", kind, ok)
 	}
-	if got, want := *substrate, (actoridjwt.WireSubstrateClaims{Atespace: "team-a", ActorName: "my-actor", ActorUID: actor.GetMetadata().GetUid(), Node: "node-1"}); got != want {
-		t.Errorf("worker-for-actor.ate.dev = %+v, want %+v", got, want)
+	if diff := cmp.Diff(actoridjwt.WireSubstrateClaims{Atespace: "team-a", ActorName: "my-actor", ActorUID: actor.GetMetadata().GetUid(), Node: "node-1"}, *substrate); diff != "" {
+		t.Errorf("worker-for-actor.ate.dev mismatch (-want +got):\n%s", diff)
 	}
 
 	expiresAt := resp.GetExpireTime().AsTime()
@@ -391,4 +393,262 @@ func TestNodeRefusalLogNamesCredential(t *testing.T) {
 			}
 		})
 	}
+}
+
+func addBoundExternalVolume(st *fakeActorStore, actor *ateapi.Actor, tmplVolName, evName, driverName, storageVolumeID string) {
+	atespace := actor.GetMetadata().GetAtespace()
+	actor.Status.ExternalVolumes = append(actor.Status.ExternalVolumes, &ateapi.ActorExternalVolume{
+		Name:           tmplVolName,
+		ExternalVolume: &ateapi.ObjectRef{Atespace: atespace, Name: evName},
+	})
+	var csi *ateapi.CsiVolumeStatus
+	if storageVolumeID != "" || driverName != "" {
+		csi = &ateapi.CsiVolumeStatus{
+			VolumeId:   storageVolumeID,
+			DriverName: driverName,
+		}
+	}
+	st.externalVolumes[resources.ExternalVolumeRef{Atespace: atespace, Name: evName}] = &ateapi.ExternalVolume{
+		Metadata: &ateapi.ResourceMetadata{Atespace: atespace, Name: evName},
+		Status:   &ateapi.ExternalVolumeStatus{Csi: csi},
+	}
+}
+
+func TestMintWorkerActorJwt_CSIDriver(t *testing.T) {
+	const (
+		actorUID      = "3b9f1e77-2c4d-4a80-91be-6d5c8f0a7e21"
+		driverDefault = "fusionfs.storage.gke.io"
+		driverSTSA    = "sts-a.csi.example.com"
+		driverSTSB    = "sts-b.csi.example.com"
+		driverNoToken = "nfs.csi.k8s.io"
+		sharedSTSAud  = "api://AzureADTokenExchange"
+	)
+
+	newServer := func(t *testing.T) (*Server, *fakeActorStore, *ateapi.Actor) {
+		t.Helper()
+		st, actor := newFakeStoreWithActor("team-a", "my-actor", actorUID)
+		st.csiDrivers[driverDefault] = &ateapi.CsiDriver{
+			Metadata:   &ateapi.ResourceMetadata{Name: "csi-fusionfs"},
+			DriverName: driverDefault,
+			ActorToken: &ateapi.CsiDriverActorTokenConfig{},
+		}
+		st.csiDrivers[driverSTSA] = &ateapi.CsiDriver{
+			Metadata:   &ateapi.ResourceMetadata{Name: "csi-sts-a"},
+			DriverName: driverSTSA,
+			ActorToken: &ateapi.CsiDriverActorTokenConfig{Audience: sharedSTSAud},
+		}
+		st.csiDrivers[driverSTSB] = &ateapi.CsiDriver{
+			Metadata:   &ateapi.ResourceMetadata{Name: "csi-sts-b"},
+			DriverName: driverSTSB,
+			ActorToken: &ateapi.CsiDriverActorTokenConfig{Audience: sharedSTSAud},
+		}
+		st.csiDrivers[driverNoToken] = &ateapi.CsiDriver{
+			Metadata:   &ateapi.ResourceMetadata{Name: "csi-nfs"},
+			DriverName: driverNoToken,
+		}
+		s := New(st, &fakeControl{}, testAteletSPIFFEID, nil, testActorJWTIssuer, newTestJWTPool(t), preview.NewForTest(t))
+		return s, st, actor
+	}
+
+	ctx := ateletauthtest.ContextWith(ateletauthtest.CertOn(t, "node-1"))
+	actorRef := &ateapi.ObjectRef{Atespace: "team-a", Name: "my-actor"}
+
+	t.Run("snapshot token unchanged omits CSI claims", func(t *testing.T) {
+		s, st, actor := newServer(t)
+		addBoundExternalVolume(st, actor, "data", "data-ev", driverDefault, "vol-raw-1")
+
+		resp, err := s.MintWorkerActorJwt(ctx, &ateapi.MintWorkerActorJwtRequest{
+			Actor:     actorRef,
+			ActorUid:  actorUID,
+			Audiences: []string{resources.ObjectStorePluginAudience},
+		})
+		if err != nil {
+			t.Fatalf("MintWorkerActorJwt() failed: %v", err)
+		}
+		claims := decodeJWTClaims(t, resp.GetActorJwt())
+		_, sub, ok := claims.Substrate()
+		if !ok {
+			t.Fatal("missing substrate claims")
+		}
+		if sub.CSIDriver != "" || len(sub.VolumeIDs) != 0 {
+			t.Errorf("snapshot token unexpectedly carried CSI claims: %+v", sub)
+		}
+	})
+
+	t.Run("single CSI driver with default audience and cached driver lookup", func(t *testing.T) {
+		s, st, actor := newServer(t)
+		addBoundExternalVolume(st, actor, "vol-b", "ev-b", driverDefault, "raw-handle-b")
+		addBoundExternalVolume(st, actor, "vol-a", "ev-a", driverDefault, "raw-handle-a")
+
+		for i := range 2 {
+			resp, err := s.MintWorkerActorJwt(ctx, &ateapi.MintWorkerActorJwtRequest{
+				Actor:         actorRef,
+				ActorUid:      actorUID,
+				Audiences:     []string{driverDefault},
+				CsiDriverName: driverDefault,
+			})
+			if err != nil {
+				t.Fatalf("call %d MintWorkerActorJwt() failed: %v", i, err)
+			}
+			claims := decodeJWTClaims(t, resp.GetActorJwt())
+			var audiences []string
+			if err := json.Unmarshal(claims.Audiences, &audiences); err != nil {
+				t.Fatalf("unmarshal aud: %v", err)
+			}
+			if diff := cmp.Diff([]string{driverDefault}, audiences); diff != "" {
+				t.Errorf("aud mismatch (-want +got):\n%s", diff)
+			}
+			kind, sub, ok := claims.Substrate()
+			if !ok || kind != actoridjwt.KindWorkerForActor {
+				t.Fatalf("kind = %v (ok=%v), want KindWorkerForActor", kind, ok)
+			}
+			want := actoridjwt.WireSubstrateClaims{
+				Atespace:  "team-a",
+				ActorName: "my-actor",
+				ActorUID:  actorUID,
+				Node:      "node-1",
+				CSIDriver: driverDefault,
+				VolumeIDs: []string{"raw-handle-a", "raw-handle-b"},
+			}
+			if diff := cmp.Diff(want, *sub); diff != "" {
+				t.Errorf("worker-for-actor.ate.dev mismatch (-want +got):\n%s", diff)
+			}
+		}
+		if st.csiDriverGets != 1 {
+			t.Errorf("GetCSIDriverByDriverName called %d times, want 1 (cached)", st.csiDriverGets)
+		}
+	})
+
+	t.Run("multi-driver isolation and shared fixed STS audience", func(t *testing.T) {
+		s, st, actor := newServer(t)
+		addBoundExternalVolume(st, actor, "vol-default", "ev-1", driverDefault, "handle-default")
+		addBoundExternalVolume(st, actor, "vol-sts-a1", "ev-2", driverSTSA, "handle-a-1")
+		addBoundExternalVolume(st, actor, "vol-sts-a2", "ev-3", driverSTSA, "handle-a-2")
+		addBoundExternalVolume(st, actor, "vol-sts-b", "ev-4", driverSTSB, "handle-b-1")
+
+		for _, tc := range []struct {
+			driver   string
+			audience string
+			wantVols []string
+		}{
+			{driverDefault, driverDefault, []string{"handle-default"}},
+			{driverSTSA, sharedSTSAud, []string{"handle-a-1", "handle-a-2"}},
+			{driverSTSB, sharedSTSAud, []string{"handle-b-1"}},
+		} {
+			resp, err := s.MintWorkerActorJwt(ctx, &ateapi.MintWorkerActorJwtRequest{
+				Actor:         actorRef,
+				ActorUid:      actorUID,
+				Audiences:     []string{tc.audience},
+				CsiDriverName: tc.driver,
+			})
+			if err != nil {
+				t.Fatalf("MintWorkerActorJwt(%s) failed: %v", tc.driver, err)
+			}
+			claims := decodeJWTClaims(t, resp.GetActorJwt())
+			_, sub, ok := claims.Substrate()
+			if !ok {
+				t.Fatalf("missing substrate claims for %s", tc.driver)
+			}
+			if sub.CSIDriver != tc.driver {
+				t.Errorf("csiDriver = %q, want %q", sub.CSIDriver, tc.driver)
+			}
+			if diff := cmp.Diff(tc.wantVols, sub.VolumeIDs); diff != "" {
+				t.Errorf("volumeIds for %s mismatch (-want +got):\n%s", tc.driver, diff)
+			}
+		}
+	})
+
+	t.Run("rejections", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			setup     func(*fakeActorStore, *ateapi.Actor)
+			driver    string
+			audiences []string
+			want      codes.Code
+		}{
+			{
+				name:      "unknown CsiDriver",
+				driver:    "missing.csi.example.com",
+				audiences: []string{"missing.csi.example.com"},
+				want:      codes.NotFound,
+			},
+			{
+				name: "CsiDriver without actor_token",
+				setup: func(st *fakeActorStore, actor *ateapi.Actor) {
+					addBoundExternalVolume(st, actor, "data", "ev-1", driverNoToken, "nfs-vol-1")
+				},
+				driver:    driverNoToken,
+				audiences: []string{driverNoToken},
+				want:      codes.FailedPrecondition,
+			},
+			{
+				name: "bundled second audience rejected",
+				setup: func(st *fakeActorStore, actor *ateapi.Actor) {
+					addBoundExternalVolume(st, actor, "data", "ev-1", driverDefault, "vol-1")
+				},
+				driver:    driverDefault,
+				audiences: []string{driverDefault, resources.ObjectStorePluginAudience},
+				want:      codes.InvalidArgument,
+			},
+			{
+				name: "bundled second audience rejected on custom STS audience",
+				setup: func(st *fakeActorStore, actor *ateapi.Actor) {
+					addBoundExternalVolume(st, actor, "data", "ev-1", driverSTSA, "vol-1")
+				},
+				driver:    driverSTSA,
+				audiences: []string{sharedSTSAud, "https://extra.example.com"},
+				want:      codes.InvalidArgument,
+			},
+			{
+				name: "mismatched audience rejected",
+				setup: func(st *fakeActorStore, actor *ateapi.Actor) {
+					addBoundExternalVolume(st, actor, "data", "ev-1", driverSTSA, "vol-1")
+				},
+				driver:    driverSTSA,
+				audiences: []string{driverSTSA},
+				want:      codes.InvalidArgument,
+			},
+			{
+				name:      "zero bound volumes rejected",
+				driver:    driverDefault,
+				audiences: []string{driverDefault},
+				want:      codes.FailedPrecondition,
+			},
+			{
+				name: "zero bound volumes for requested driver when another driver has volumes",
+				setup: func(st *fakeActorStore, actor *ateapi.Actor) {
+					addBoundExternalVolume(st, actor, "other", "ev-1", driverSTSA, "vol-a")
+				},
+				driver:    driverSTSB,
+				audiences: []string{sharedSTSAud},
+				want:      codes.FailedPrecondition,
+			},
+			{
+				name: "unprovisioned ExternalVolume does not count as bound",
+				setup: func(st *fakeActorStore, actor *ateapi.Actor) {
+					addBoundExternalVolume(st, actor, "pending", "ev-pending", "", "")
+				},
+				driver:    driverDefault,
+				audiences: []string{driverDefault},
+				want:      codes.FailedPrecondition,
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				s, st, actor := newServer(t)
+				if tc.setup != nil {
+					tc.setup(st, actor)
+				}
+				_, err := s.MintWorkerActorJwt(ctx, &ateapi.MintWorkerActorJwtRequest{
+					Actor:         actorRef,
+					ActorUid:      actorUID,
+					Audiences:     tc.audiences,
+					CsiDriverName: tc.driver,
+				})
+				if got := apierror.Code(err); got != tc.want {
+					t.Errorf("MintWorkerActorJwt() code = %v, want %v (err: %v)", got, tc.want, err)
+				}
+			})
+		}
+	})
 }

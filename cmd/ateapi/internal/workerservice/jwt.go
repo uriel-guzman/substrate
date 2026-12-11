@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
@@ -67,11 +68,22 @@ func (s *Server) MintWorkerActorJwt(ctx context.Context, req *ateapi.MintWorkerA
 		return nil, apierror.Aborted("conflict; actor has been deleted and recreated")
 	}
 
+	meta := dbActor.GetMetadata()
+	var csiDriver string
+	var volumeIDs []string
+	if name := req.GetCsiDriverName(); name != "" {
+		ids, err := s.resolveCSITokenScope(ctx, dbActor, name, req.GetAudiences())
+		if err != nil {
+			return nil, err
+		}
+		csiDriver = name
+		volumeIDs = ids
+	}
+
 	// JWT timestamps have one-second resolution. Truncating keeps expire_time
 	// equal to the exp claim.
 	now := time.Now().Truncate(time.Second)
 	expiresAt := now.Add(workerActorJWTLifetime)
-	meta := dbActor.GetMetadata()
 	claims := &actoridjwt.Claims{
 		Kind:       actoridjwt.KindWorkerForActor,
 		Issuer:     s.actorJWTIssuer,
@@ -87,6 +99,8 @@ func (s *Server) MintWorkerActorJwt(ctx context.Context, req *ateapi.MintWorkerA
 			ActorName: meta.GetName(),
 			ActorUID:  meta.GetUid(),
 			Node:      caller.NodeName,
+			CSIDriver: csiDriver,
+			VolumeIDs: volumeIDs,
 		},
 	}
 	token, err := s.actorIDJWTPool.SignJWT(claims)
@@ -97,6 +111,56 @@ func (s *Server) MintWorkerActorJwt(ctx context.Context, req *ateapi.MintWorkerA
 		ActorJwt:   token,
 		ExpireTime: timestamppb.New(expiresAt),
 	}, nil
+}
+
+// resolveCSITokenScope validates that csiDriverName opts into per-actor tokens,
+// that audiences contains only the driver's effective audience, and collects
+// the actor's raw storage volume IDs bound to that driver.
+func (s *Server) resolveCSITokenScope(ctx context.Context, actor *ateapi.Actor, csiDriverName string, audiences []string) ([]string, error) {
+	driver, err := s.csiDrivers.GetByDriverName(ctx, csiDriverName)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, apierror.NotFound("CsiDriver for driver_name %q not found", csiDriverName)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("while retrieving CsiDriver %q: %w", csiDriverName, err)
+	}
+	if driver.GetActorToken() == nil {
+		return nil, apierror.FailedPrecondition("CsiDriver %q does not enable actor_token", csiDriverName)
+	}
+	effectiveAudience := resources.CSIDriverActorTokenAudience(driver)
+	if effectiveAudience == "" || effectiveAudience == resources.ObjectStorePluginAudience {
+		return nil, apierror.FailedPrecondition("CsiDriver %q has invalid effective actor_token audience %q", csiDriverName, effectiveAudience)
+	}
+	if len(audiences) != 1 || audiences[0] != effectiveAudience {
+		return nil, apierror.InvalidArgument("audiences must contain only the CsiDriver's effective audience %q", effectiveAudience)
+	}
+
+	var volumeIDs []string
+	for _, vol := range actor.GetStatus().GetExternalVolumes() {
+		ref := vol.GetExternalVolume()
+		if ref == nil {
+			continue
+		}
+		ev, err := s.store.GetExternalVolume(ctx, resources.ExternalVolumeRefFromObjectRef(ref))
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("while retrieving ExternalVolume %s/%s: %w", ref.GetAtespace(), ref.GetName(), err)
+		}
+		csi := ev.GetStatus().GetCsi()
+		if csi == nil || csi.GetDriverName() != csiDriverName || csi.GetVolumeId() == "" {
+			continue
+		}
+		volumeIDs = append(volumeIDs, csi.GetVolumeId())
+	}
+	slices.Sort(volumeIDs)
+	volumeIDs = slices.Compact(volumeIDs)
+	if len(volumeIDs) == 0 {
+		meta := actor.GetMetadata()
+		return nil, apierror.FailedPrecondition("actor %s/%s has no bound volumes for CSI driver %q", meta.GetAtespace(), meta.GetName(), csiDriverName)
+	}
+	return volumeIDs, nil
 }
 
 // checkActorOnNode refuses a mint from an atelet whose node does not host the
