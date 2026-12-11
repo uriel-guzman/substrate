@@ -77,14 +77,30 @@ type Plugin struct {
 var _ volume.VolumePluginControlPlane = (*Plugin)(nil)
 var _ volume.VolumePluginWorkerPlane = (*Plugin)(nil)
 
+// PluginOption configures a Plugin constructed by NewPlugin.
+type PluginOption func(*Plugin)
+
+// WithStagingDirPrefix overrides the parent directory for CSI volume staging paths.
+func WithStagingDirPrefix(dir string) PluginOption {
+	return func(p *Plugin) {
+		if dir != "" {
+			p.stagingDirPrefix = dir
+		}
+	}
+}
+
 // NewPlugin creates a new Plugin adapter. Call InitControllerCapabilities or
 // InitNodeCapabilities before use; until then, no optional RPC is reported as supported.
-func NewPlugin(client *Client, driverName string) *Plugin {
-	return &Plugin{
+func NewPlugin(client *Client, driverName string, opts ...PluginOption) *Plugin {
+	p := &Plugin{
 		client:           client,
 		driverName:       driverName,
 		stagingDirPrefix: filepath.Join(nodepath.BasePath, "staging"),
 	}
+	for _, opt := range opts {
+		opt(p)
+	}
+	return p
 }
 
 // Close closes the underlying CSI client connection.
