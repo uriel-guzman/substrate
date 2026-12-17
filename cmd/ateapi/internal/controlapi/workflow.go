@@ -24,6 +24,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/api/objectstore/v1"
+	"go.ate.dev/substrate/cmd/ateapi/internal/csidrivercache"
 	"go.ate.dev/substrate/cmd/ateapi/internal/scheduling"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
@@ -113,6 +114,7 @@ type ActorWorkflow struct {
 	instruments             *Instruments
 	egressGatewayAddress    string
 	pluginRegistry          VolumePluginRegistry
+	csiDriverCache          *csidrivercache.Cache
 	objectStorePlugin       objectstore.ControlProviderClient
 	clusterSnapshotLocation string
 	gates                   *preview.Gates
