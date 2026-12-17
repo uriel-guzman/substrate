@@ -74,6 +74,29 @@ func TestLoadCSIDriverManifest(t *testing.T) {
 			manifest: `{"metadata":{"name":"csi-nfs"},"driverName":"nfs.csi.k8s.io","controllerEndpoint":{"host":"csi-nfs-controller.kube-system.svc","port":50052},"tls":{"serverName":"csi-nfs-controller.kube-system.svc"}}`,
 			want:     wantNFS,
 		},
+		{
+			name:     "actorToken empty object opts in with default audience",
+			manifest: "metadata: {name: csi-nfs}\ndriverName: nfs.csi.k8s.io\ncontrollerEndpoint: {host: csi-nfs-controller.kube-system.svc, port: 50052}\ntls: {serverName: csi-nfs-controller.kube-system.svc}\nactorToken: {}\n",
+			want: func() *ateapi.CsiDriver {
+				d := proto.CloneOf(wantNFS)
+				d.ActorToken = &ateapi.CsiDriverActorTokenConfig{}
+				return d
+			}(),
+		},
+		{
+			name:     "actor_token snake_case with custom audience",
+			manifest: "metadata: {name: csi-nfs}\ndriver_name: nfs.csi.k8s.io\ncontroller_endpoint: {host: csi-nfs-controller.kube-system.svc, port: 50052}\ntls: {server_name: csi-nfs-controller.kube-system.svc}\nactor_token: {audience: 'api://AzureADTokenExchange'}\n",
+			want: func() *ateapi.CsiDriver {
+				d := proto.CloneOf(wantNFS)
+				d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Audience: "api://AzureADTokenExchange"}
+				return d
+			}(),
+		},
+		{
+			name:     "actorToken null leaves actor_token unset",
+			manifest: "metadata: {name: csi-nfs}\ndriverName: nfs.csi.k8s.io\ncontrollerEndpoint: {host: csi-nfs-controller.kube-system.svc, port: 50052}\ntls: {serverName: csi-nfs-controller.kube-system.svc}\nactorToken: null\n",
+			want:     wantNFS,
+		},
 		{name: "missing metadata.name", manifest: "driverName: nfs.csi.k8s.io\ncontrollerEndpoint: {host: 127.0.0.1, port: 9000}", wantErr: "metadata.name is required"},
 		{name: "atespace set", manifest: "metadata: {atespace: team-a, name: csi-nfs}", wantErr: "metadata.atespace must be empty"},
 		{name: "unknown field", manifest: "metadata: {name: csi-nfs}\nendpoint: tcp://127.0.0.1:9000", wantErr: "invalid CsiDriver"},

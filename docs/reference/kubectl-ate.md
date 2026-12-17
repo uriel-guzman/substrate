@@ -159,7 +159,7 @@ kubectl ate delete atespace <atespace>
 
 ### CSI Drivers
 
-A **CSI driver** (`CsiDriver`) is a global-scoped resource that records connection settings for a CSI driver (`driverName`): its controller gRPC endpoint (`controllerEndpoint`) and mTLS settings (`tls`). `ate-api-server` reads this resource when resolving a CSI driver's controller endpoint (see [CSI Volumes](../guides/csi-volumes.md)). `driverName` is immutable after creation, while `controllerEndpoint` and `tls` can be replaced with `update`. Creating or updating a CSI driver requires the `ExternalVolumes` preview gate on the server and `--preview` on the CLI; `get` and `delete` work even when the gate is disabled so existing drivers can be inspected and removed.
+A **CSI driver** (`CsiDriver`) is a global-scoped resource that records connection settings for a CSI driver (`driverName`): its controller gRPC endpoint (`controllerEndpoint`), mTLS settings (`tls`), and optional per-actor worker JWT settings (`actorToken`). `ate-api-server` reads this resource when resolving a CSI driver's controller endpoint (see [CSI Volumes](../guides/csi-volumes.md)). `driverName` and `actorToken` are immutable after creation, while `controllerEndpoint` and `tls` can be replaced with `update`. Creating or updating a CSI driver requires the `ExternalVolumes` preview gate on the server and `--preview` on the CLI; `get` and `delete` work even when the gate is disabled so existing drivers can be inspected and removed.
 
 Example `csi-driver.yaml`:
 
@@ -202,6 +202,7 @@ kubectl ate delete csi-driver <name> --uid <uid> --version <version>
 | `DRIVER` | The unique CSI driver name (`driverName`) this resource binds to. |
 | `CONTROLLER-ENDPOINT` | The CSI controller gRPC endpoint (`host:port`). |
 | `TLS` | Controller connection TLS mode: `mtls (pod-identity)` or `disabled`. |
+| `ACTOR-TOKEN` | Effective per-actor worker JWT audience (`actorToken.audience` or `driverName`), or `disabled`. |
 | `AGE` | Time elapsed since the CSI driver was created. |
 
 ### External Volume Classes
