@@ -88,6 +88,10 @@ type MountVolumeRequest struct {
 	// MountOptions are passed to the CSI driver as MountFlags in the
 	// VolumeCapability.
 	MountOptions []string
+	// ActorJWT is an optional per-actor worker JWT delivered via CSI
+	// NodePublishVolumeRequest.Secrets["ate.dev/actor_jwt"]. Never sent to
+	// NodeStageVolume.
+	ActorJWT string
 }
 
 // CreateSnapshotRequest describes a snapshot to take.
@@ -159,6 +163,9 @@ type VolumePluginControlPlane interface {
 // VolumePluginWorkerPlane abstracts storage operations performed on worker nodes.
 type VolumePluginWorkerPlane interface {
 	MountVolume(ctx context.Context, req MountVolumeRequest) error
+	// RepublishVolume refreshes an already-mounted volume by invoking
+	// NodePublishVolume directly without re-running NodeStageVolume.
+	RepublishVolume(ctx context.Context, req MountVolumeRequest) error
 	UnmountVolume(ctx context.Context, volumeID string, targetPath string) error
 	// SupportsVolumeMountGroup reports whether the driver applies
 	// MountVolumeRequest.VolumeMountGroup itself.
