@@ -1348,3 +1348,32 @@ func TestValidateMintActorJWTRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMintWorkerActorJwtRequest(t *testing.T) {
+	base := func(csiDriverName string) *ateapi.MintWorkerActorJwtRequest {
+		return &ateapi.MintWorkerActorJwtRequest{
+			Actor:         &ateapi.ObjectRef{Atespace: "ns1", Name: "id1"},
+			ActorUid:      someActorUID,
+			Audiences:     []string{"fusionfs.storage.gke.io"},
+			CsiDriverName: csiDriverName,
+		}
+	}
+	p := field.NewPath("csi_driver_name")
+	tests := []struct {
+		name string
+		req  *ateapi.MintWorkerActorJwtRequest
+		want field.ErrorList
+	}{
+		{name: "valid without csi_driver_name", req: base("")},
+		{name: "valid with csi_driver_name", req: base("fusionfs.storage.gke.io")},
+		{name: "valid 63-char csi_driver_name", req: base("csi." + strings.Repeat("a", 59))},
+		{name: "invalid csi_driver_name format", req: base("Bad_Driver"), want: field.ErrorList{field.Invalid(p, nil, "").WithOrigin("format=k8s-long-name")}},
+		{name: "too-long csi_driver_name", req: base("csi." + strings.Repeat("a", 60)), want: field.ErrorList{field.TooLong(p, "", 63).WithOrigin("maxLength")}},
+	}
+	gates := preview.NewForTest(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertValidateErr(t, ValidateMintWorkerActorJwtRequest(context.Background(), gates, tt.req), tt.want)
+		})
+	}
+}

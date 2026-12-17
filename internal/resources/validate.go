@@ -31,6 +31,7 @@ import (
 	"unicode"
 
 	"github.com/distribution/reference"
+	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/nodepath"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
@@ -658,6 +659,42 @@ func ValidateMountOptions(fldPath *field.Path, options []string) field.ErrorList
 		errs = append(errs, field.TooLong(fldPath, nil, csiMountOptionsMaxBytes))
 	}
 	return errs
+}
+
+// ObjectStorePluginAudience is the JWT audience reserved for the object-store
+// node plugin. CSI drivers must not claim it.
+const ObjectStorePluginAudience = "objectstore-plugin.ate.dev"
+
+// ValidateCSIActorTokenAudience rejects the object-store plugin's reserved
+// audience and control characters in a CSI driver's actor-token audience.
+func ValidateCSIActorTokenAudience(fldPath *field.Path, audience string) field.ErrorList {
+	if audience == "" {
+		return nil
+	}
+	var errs field.ErrorList
+	if audience == ObjectStorePluginAudience {
+		errs = append(errs, field.Invalid(fldPath, audience, fmt.Sprintf("must not be %q", ObjectStorePluginAudience)))
+	}
+	for _, r := range audience {
+		if unicode.IsControl(r) {
+			errs = append(errs, field.Invalid(fldPath, audience, "must not contain control characters"))
+			break
+		}
+	}
+	return errs
+}
+
+// CSIDriverActorTokenAudience returns the effective JWT audience for driver, or
+// empty if driver does not opt into per-actor worker JWTs.
+func CSIDriverActorTokenAudience(driver *ateapi.CsiDriver) string {
+	cfg := driver.GetActorToken()
+	if cfg == nil {
+		return ""
+	}
+	if aud := cfg.GetAudience(); aud != "" {
+		return aud
+	}
+	return driver.GetDriverName()
 }
 
 // ValidateCSIMap bounds a map a CSI driver produced (a volume or publish
