@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -431,4 +432,52 @@ func TestVerificationKeysCarryAlgorithm(t *testing.T) {
 	if diff := cmp.Diff(map[string]string{"es": "ES256", "rs": "RS256"}, got); diff != "" {
 		t.Errorf("verification key algorithms (-want +got):\n%s", diff)
 	}
+}
+
+func TestRefreshingPool_ConcurrentSignAndRefresh(t *testing.T) {
+	poolBytes, _, err := GeneratePool("ES256", "1")
+	if err != nil {
+		t.Fatalf("GeneratePool: %v", err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		poolFile := filepath.Join(t.TempDir(), "pool.json")
+		if err := os.WriteFile(poolFile, poolBytes, 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		rp, err := NewRefreshingPool(poolFile)
+		if err != nil {
+			t.Fatalf("NewRefreshingPool: %v", err)
+		}
+
+		signMany := func() {
+			var wg sync.WaitGroup
+			errs := make(chan error, 16)
+			for range 16 {
+				wg.Go(func() {
+					_, err := rp.SignJWT(&actoridjwt.Claims{
+						Kind:       actoridjwt.KindWorkerForActor,
+						Issuer:     "https://idp.ate-system.svc",
+						Subject:    "worker-for-actor/team-a/bot",
+						Audiences:  []string{"default.csi.example.com"},
+						Expiration: time.Now().Add(time.Hour),
+						Substrate:  actoridjwt.SubstrateClaims{Atespace: "team-a", ActorName: "bot", ActorUID: "u", Node: "node-1"},
+					})
+					if err != nil {
+						errs <- err
+					}
+				})
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				t.Errorf("concurrent SignJWT failed: %v", err)
+			}
+		}
+
+		signMany()
+
+		// Advance past the 1m reload interval so concurrent callers race into reload.
+		time.Sleep(61 * time.Second)
+		signMany()
+	})
 }
