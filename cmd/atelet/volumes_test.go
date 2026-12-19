@@ -232,7 +232,7 @@ func TestMountExternalVolumes(t *testing.T) {
 			},
 		}
 
-		err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, durableVol, extVol2}, nil)
+		_, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, durableVol, extVol2}, nil)
 		if err != nil {
 			t.Fatalf("mountExternalVolumes failed unexpectedly: %v", err)
 		}
@@ -278,7 +278,7 @@ func TestMountExternalVolumes(t *testing.T) {
 					},
 				}
 				groups := map[string]uint32{"vol-1": gid}
-				if err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, groups); err != nil {
+				if _, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, groups); err != nil {
 					t.Fatalf("mountExternalVolumes failed unexpectedly: %v", err)
 				}
 
@@ -321,7 +321,7 @@ func TestMountExternalVolumes(t *testing.T) {
 		}
 		// A group the test user isn't in, so chgrp fails with EPERM.
 		groups := map[string]uint32{"vol-1": math.MaxInt32 - 1}
-		if err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1}, groups); err != nil {
+		if _, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1}, groups); err != nil {
 			t.Fatalf("mountExternalVolumes failed unexpectedly: %v", err)
 		}
 		if len(fake.mountCalls) != 1 {
@@ -345,7 +345,7 @@ func TestMountExternalVolumes(t *testing.T) {
 			},
 		}
 
-		err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1}, nil)
+		_, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1}, nil)
 		if err != nil {
 			t.Fatalf("mountExternalVolumes with existing directory failed: %v", err)
 		}
@@ -375,7 +375,7 @@ func TestMountExternalVolumes(t *testing.T) {
 			volumePlugins: map[string]volume.VolumePluginWorkerPlane{},
 		}
 
-		err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{unknownVol}, nil)
+		_, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{unknownVol}, nil)
 		if err == nil {
 			t.Fatal("expected mountExternalVolumes to fail with unknown plugin, got nil")
 		}
@@ -397,7 +397,7 @@ func TestMountExternalVolumes(t *testing.T) {
 			},
 		}
 
-		err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1}, nil)
+		_, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1}, nil)
 		if err == nil {
 			t.Fatal("expected mountExternalVolumes to fail, got nil")
 		}
@@ -419,7 +419,7 @@ func TestMountExternalVolumes(t *testing.T) {
 			},
 		}
 
-		err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, nil)
+		_, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, nil)
 		if err == nil {
 			t.Fatal("expected mountExternalVolumes to fail, got nil")
 		}
@@ -446,7 +446,7 @@ func TestMountExternalVolumes(t *testing.T) {
 			},
 		}
 
-		err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, nil)
+		_, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, nil)
 		if err == nil {
 			t.Fatal("expected mountExternalVolumes to fail when vol-2 fails, got nil")
 		}
@@ -498,7 +498,7 @@ func TestMountExternalVolumes(t *testing.T) {
 			},
 		}
 
-		if err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{volWithOpts}, nil); err != nil {
+		if _, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{volWithOpts}, nil); err != nil {
 			t.Fatalf("mountExternalVolumes failed: %v", err)
 		}
 
@@ -545,16 +545,23 @@ func TestMountExternalVolumes(t *testing.T) {
 		authPlugin := &fakeWorkerPlugin{}
 		plainPlugin := &fakeWorkerPlugin{}
 		minter := &fakeJWTMinter{jwt: "csi-actor-jwt-1", expiry: time.Now().Add(time.Hour)}
+		jwts := newWorkerActorJWTs(minter)
 		s := &Atelet{
 			volumePlugins: map[string]volume.VolumePluginWorkerPlane{
 				"auth.csi.example.com":  authPlugin,
 				"plain.csi.example.com": plainPlugin,
 			},
-			workerActorJWTs: newWorkerActorJWTs(minter),
+			workerActorJWTs: jwts,
 		}
+		s.csiTokenRefresher = newCSITokenRefresher(t.Context(), jwts, s.getPlugin)
+		t.Cleanup(s.csiTokenRefresher.StopAll)
 
-		if err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{vol1, volPlain, vol2}, nil); err != nil {
+		reg, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{vol1, volPlain, vol2}, nil)
+		if err != nil {
 			t.Fatalf("mountExternalVolumes failed: %v", err)
+		}
+		if reg == nil {
+			t.Fatal("expected non-nil CSI token refresher registration")
 		}
 		if len(minter.got) != 1 {
 			t.Fatalf("mint count = %d, want 1 (second volume on same driver should hit cache)", len(minter.got))
@@ -570,7 +577,7 @@ func TestMountExternalVolumes(t *testing.T) {
 		}
 	})
 
-	t.Run("mint failure aborts mount without calling plugin", func(t *testing.T) {
+	t.Run("mint failure aborts mount without calling plugin or registering refresher", func(t *testing.T) {
 		useTempNodeDirs(t)
 		setupMountDirs(t, actorUID)
 
@@ -584,15 +591,22 @@ func TestMountExternalVolumes(t *testing.T) {
 		}
 		authPlugin := &fakeWorkerPlugin{}
 		minter := &fakeJWTMinter{err: status.Error(codes.FailedPrecondition, "no bound volumes")}
+		jwts := newWorkerActorJWTs(minter)
 		s := &Atelet{
 			volumePlugins: map[string]volume.VolumePluginWorkerPlane{
 				"auth.csi.example.com": authPlugin,
 			},
-			workerActorJWTs: newWorkerActorJWTs(minter),
+			workerActorJWTs: jwts,
 		}
+		s.csiTokenRefresher = newCSITokenRefresher(t.Context(), jwts, s.getPlugin)
+		t.Cleanup(s.csiTokenRefresher.StopAll)
 
-		if err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{vol}, nil); err == nil {
+		reg, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{vol}, nil)
+		if err == nil {
 			t.Fatal("expected error when minting fails, got nil")
+		}
+		if reg != nil {
+			t.Errorf("expected nil registration on mount failure, got %v", reg)
 		}
 		if len(authPlugin.mountCalls) != 0 {
 			t.Errorf("MountVolume called %d times after mint failure, want 0", len(authPlugin.mountCalls))
@@ -630,7 +644,7 @@ func TestMountExternalVolumes(t *testing.T) {
 					},
 					workerActorJWTs: newWorkerActorJWTs(&fakeJWTMinter{jwt: jwt, expiry: time.Now().Add(time.Hour)}),
 				}
-				err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{vol}, nil)
+				_, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{vol}, nil)
 				if got := status.Code(err); got != codes.InvalidArgument {
 					t.Errorf("mountExternalVolumes code = %v (%v), want InvalidArgument", got, err)
 				}
@@ -671,7 +685,7 @@ func TestMountExternalVolumes(t *testing.T) {
 					},
 					workerActorJWTs: newWorkerActorJWTs(&fakeJWTMinter{err: status.Error(tc.mint, "boom")}),
 				}
-				err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{vol}, nil)
+				_, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{vol}, nil)
 				if got := apierror.Code(err); got != tc.want {
 					t.Errorf("mountExternalVolumes code = %v (%v), want %v", got, err, tc.want)
 				}
@@ -711,7 +725,7 @@ func TestVolumeHostDirectoryCleanup(t *testing.T) {
 			},
 		}
 
-		if err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, nil); err != nil {
+		if _, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, nil); err != nil {
 			t.Fatalf("mountExternalVolumes failed: %v", err)
 		}
 
@@ -747,7 +761,7 @@ func TestVolumeHostDirectoryCleanup(t *testing.T) {
 		}
 
 		// Mount and then unmount external volumes.
-		if err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, nil); err != nil {
+		if _, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1, extVol2}, nil); err != nil {
 			t.Fatalf("mountExternalVolumes failed: %v", err)
 		}
 		if err := s.unmountExternalVolumes(ctx, actorUID, []*ateletpb.Volume{extVol1, extVol2}); err != nil {
@@ -795,7 +809,7 @@ func TestVolumeHostDirectoryCleanup(t *testing.T) {
 			},
 		}
 
-		if err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1}, nil); err != nil {
+		if _, err := s.mountExternalVolumes(ctx, actor, []*ateletpb.Volume{extVol1}, nil); err != nil {
 			t.Fatalf("mountExternalVolumes failed: %v", err)
 		}
 

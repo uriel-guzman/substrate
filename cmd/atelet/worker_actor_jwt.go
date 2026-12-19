@@ -111,6 +111,12 @@ func (j *workerActorJWTs) getForCSI(ctx context.Context, actor actorRef, driverN
 	return j.getScoped(ctx, actor, driverName, audience, driverName, csiCacheMinRemaining)
 }
 
+// refreshForCSI mints a fresh CSI-scoped JWT bypassing the cache read and
+// stores the new token in the cache.
+func (j *workerActorJWTs) refreshForCSI(ctx context.Context, actor actorRef, driverName, audience string) (cachedWorkerActorJWT, error) {
+	return j.mintAndCache(ctx, actor, driverName, audience, driverName)
+}
+
 func (j *workerActorJWTs) getScoped(ctx context.Context, actor actorRef, scopeKey, audience, csiDriverName string, minRemaining func(cachedWorkerActorJWT) time.Duration) (cachedWorkerActorJWT, error) {
 	key := workerActorJWTKey{actorUID: actor.uid, scopeKey: scopeKey, audience: audience}
 	if v, ok := j.cache.Get(key); ok {
