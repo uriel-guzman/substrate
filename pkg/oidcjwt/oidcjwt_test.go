@@ -31,6 +31,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -221,6 +222,8 @@ func TestVerifyWorkerForActorToken(t *testing.T) {
 			"actorName": "test-actor",
 			"actorUID":  "uid-9999",
 			"node":      "worker-node-1",
+			"csiDriver": "blob.csi.example.com",
+			"volumeIds": []string{"vol-1", "vol-2"},
 		},
 	}
 
@@ -239,6 +242,12 @@ func TestVerifyWorkerForActorToken(t *testing.T) {
 	}
 	if verified.ActorClaims.Node != "worker-node-1" {
 		t.Errorf("got Node %q, want worker-node-1", verified.ActorClaims.Node)
+	}
+	if verified.ActorClaims.CSIDriver != "blob.csi.example.com" {
+		t.Errorf("got CSIDriver %q, want blob.csi.example.com", verified.ActorClaims.CSIDriver)
+	}
+	if want := []string{"vol-1", "vol-2"}; !slices.Equal(verified.ActorClaims.VolumeIDs, want) {
+		t.Errorf("got VolumeIDs %v, want %v", verified.ActorClaims.VolumeIDs, want)
 	}
 }
 

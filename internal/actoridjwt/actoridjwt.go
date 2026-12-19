@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -93,6 +94,13 @@ type SubstrateClaims struct {
 	// with where the actor is when the token is used. Empty on an actor's
 	// own token, which is not tied to a node.
 	Node string
+	// CSIDriver is the CSI driver name a worker-for-actor token was minted for.
+	// Empty on an actor's own token and on non-CSI worker-for-actor tokens.
+	CSIDriver string
+	// VolumeIDs lists the raw storage volume IDs bound to the actor for
+	// CSIDriver. Empty on an actor's own token and on non-CSI worker-for-actor
+	// tokens.
+	VolumeIDs []string
 }
 
 type WireClaims struct {
@@ -130,10 +138,12 @@ func (w *WireClaims) Substrate() (kind Kind, claims *WireSubstrateClaims, ok boo
 }
 
 type WireSubstrateClaims struct {
-	Atespace  string `json:"atespace,omitempty"`
-	ActorName string `json:"actorName,omitempty"`
-	ActorUID  string `json:"actorUID,omitempty"`
-	Node      string `json:"node,omitempty"`
+	Atespace  string   `json:"atespace,omitempty"`
+	ActorName string   `json:"actorName,omitempty"`
+	ActorUID  string   `json:"actorUID,omitempty"`
+	Node      string   `json:"node,omitempty"`
+	CSIDriver string   `json:"csiDriver,omitempty"`
+	VolumeIDs []string `json:"volumeIds,omitempty"`
 }
 
 func ClaimsToWire(claims *Claims) (*WireClaims, error) {
@@ -161,11 +171,16 @@ func ClaimsToWire(claims *Claims) (*WireClaims, error) {
 		ActorName: claims.Substrate.ActorName,
 		ActorUID:  claims.Substrate.ActorUID,
 		Node:      claims.Substrate.Node,
+		CSIDriver: claims.Substrate.CSIDriver,
+		VolumeIDs: slices.Clone(claims.Substrate.VolumeIDs),
 	}
 	switch claims.Kind {
 	case KindActor:
 		if substrate.Node != "" {
 			return nil, errors.New("an actor's own token carries no node")
+		}
+		if substrate.CSIDriver != "" || len(substrate.VolumeIDs) > 0 {
+			return nil, errors.New("an actor's own token carries no CSI claims")
 		}
 		wire.Actor = substrate
 	case KindWorkerForActor:
