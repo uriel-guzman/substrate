@@ -252,6 +252,18 @@ func TestWorkerActorJWTs_CSICacheKeyingAndMinRemaining(t *testing.T) {
 	if len(minter.requests()) != 5 {
 		t.Fatalf("mint count after CSI remint = %d, want 5", len(minter.requests()))
 	}
+
+	// refreshForCSI bypasses a valid cached entry and updates the cache.
+	drvARefreshed, err := j.refreshForCSI(t.Context(), testActor, "drv-a.csi.example.com", "api://AzureADTokenExchange")
+	if err != nil {
+		t.Fatalf("refreshForCSI drv-a: %v", err)
+	}
+	if drvARefreshed.jwt == drvAReminted.jwt {
+		t.Fatalf("refreshForCSI returned old token %q", drvARefreshed.jwt)
+	}
+	if got, err := j.getForCSI(t.Context(), testActor, "drv-a.csi.example.com", "api://AzureADTokenExchange"); err != nil || got.jwt != drvARefreshed.jwt {
+		t.Fatalf("getForCSI after refresh = %q, %v; want %q", got.jwt, err, drvARefreshed.jwt)
+	}
 }
 
 func TestWorkerActorJWTs_CSIMinRemainingScalesWithTTL(t *testing.T) {
