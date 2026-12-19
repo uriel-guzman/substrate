@@ -391,3 +391,92 @@ spec:
           path: /var/lib/ate
           type: DirectoryOrCreate
 ```
+
+---
+
+## 4. Per-Actor Worker JWT Authentication (`actorToken`)
+
+Storage systems that enforce per-actor authorization or exchange OIDC JWTs for short-lived cloud credentials (for example, FUSE or object-storage CSI drivers) can opt into per-actor worker JWTs on their `CsiDriver` resource.
+
+When `actorToken` is configured on a `CsiDriver`, `atelet` mints a short-lived `worker-for-actor.ate.dev` JWT from `ate-api-server` scoped to the actor and driver, passes it to the CSI Node plugin in `NodePublishVolumeRequest.secrets["ate.dev/actor_jwt"]`, and automatically refreshes it before expiry.
+
+### Enabling `actorToken` on `CsiDriver`
+
+The presence of `actorToken` on `CsiDriver` enables both per-actor JWT minting on mount and automatic pre-expiry refresh. There is no separate `enabled` or `requiresRepublish` boolean.
+
+#### Default Audience (`driverName`)
+
+Setting `actorToken: {}` uses the `CsiDriver`'s `driverName` as the JWT `aud` claim:
+
+```yaml
+metadata:
+  name: csi-my-driver
+driverName: my-driver.csi.example.com
+controllerEndpoint:
+  host: my-driver-controller.kube-system.svc.cluster.local
+  port: 50051
+tls:
+  serverName: my-driver-controller.kube-system.svc
+actorToken: {}
+```
+
+#### Custom or Shared STS Audience
+
+Set `actorToken.audience` when the driver exchanges the JWT with an external STS or identity provider that expects a fixed audience (such as `api://AzureADTokenExchange` or `sts.amazonaws.com`):
+
+```yaml
+metadata:
+  name: csi-azure-blob
+driverName: blob.csi.azure.com
+controllerEndpoint:
+  host: csi-blob-controller.kube-system.svc.cluster.local
+  port: 50051
+actorToken:
+  audience: api://AzureADTokenExchange
+```
+
+`actorToken.audience` does **not** need to be unique across `CsiDriver` resources: multiple drivers can share the same STS audience while remaining isolated by `driverName` in both `atelet`'s token cache and the minted JWT's `csiDriver` and `volumeIds` claims.
+
+> [!IMPORTANT]
+> **YAML presence and immutability:**
+> - `actorToken: {}` **enables** per-actor JWTs (non-nil empty config). Omitting `actorToken` or writing `actorToken:` / `actorToken: null` leaves it **disabled**.
+> - `actorToken` is **immutable** after `CsiDriver` creation. To enable, disable, or change `actorToken.audience`, delete and recreate the `CsiDriver`. Running actors keep the audience they mounted with: if the recreated `CsiDriver` has a different `actorToken`, their refresh fails and `atelet` retries it until they are suspended, so suspend and resume them to pick up the change. Recreating the `CsiDriver` unchanged only delays their next refresh.
+> - `actorToken.audience` is limited to 512 characters, must not contain control characters, and must not equal `"objectstore-plugin.ate.dev"` (reserved for Substrate's object-store node plugin).
+
+### CSI Node Plugin Contract (`secrets["ate.dev/actor_jwt"]`)
+
+1. **`NodePublishVolume` only:** `atelet` attaches `secrets["ate.dev/actor_jwt"]` **only** to `NodePublishVolumeRequest`. `NodeStageVolumeRequest` never receives `ate.dev/actor_jwt` (or any actor credentials).
+2. **Warm cache across volumes:** `atelet` caches minted JWTs keyed by `(actorUID, driverName, audience)` and reuses a cached token for mounts while more than 25% of its lifetime remains (15 minutes on a 1-hour token). Multiple volumes mounted by the same actor on the same driver share one mint call.
+3. **Automatic pre-expiry refresh (republish):** While the actor is running, `atelet` schedules a background refresh at 25% remaining TTL minus up to 5% lifetime jitter (70%-75% of the 1-hour lifetime, i.e., 42-45 minutes after minting). On refresh, `atelet` mints a fresh JWT and calls `NodePublishVolume` directly for each mounted volume of that driver **without** re-running `NodeStageVolume`. If the driver advertises `STAGE_UNSTAGE_VOLUME`, `atelet` still populates `staging_target_path` on the republish `NodePublishVolumeRequest`. Drivers opting into `actorToken` must handle idempotent `NodePublishVolume` calls on an already-published `target_path` to update their active credentials without disrupting open file handles. If a refresh fails, `atelet` retries it with exponential backoff, from 5 seconds up to once a minute, until it succeeds or the actor leaves the node.
+4. **Per-mount isolation on shared volumes:** Multiple actors on the same node can mount the same `volume_id` at different `target_path`s with distinct per-actor JWTs. Key per-mount credentials and handles by `target_path` (or `actorUID`), never solely by `volume_id`.
+5. **Race-safe teardown:** Before calling `NodeUnpublishVolume` during actor suspend/checkpoint or termination, `atelet` cancels any pending refresh for the actor and waits for any in-flight `NodePublishVolume` republish call to finish.
+6. **Error messages:** When a `NodePublishVolume` that carried `ate.dev/actor_jwt` fails, `atelet` reports the driver's gRPC status code and drops its message, because a message can quote the request. The driver's own logs have the details.
+
+> [!WARNING]
+> **Refresh stops when `atelet` restarts.** `atelet` keeps the volumes it refreshes in memory only ([#1372](https://github.com/agent-substrate/substrate/issues/1372)). After `atelet` restarts, as it does in every upgrade, the actors already running on its node get no further refresh: the driver keeps the last JWT it received, which expires within an hour. Suspend and resume an actor to start its refresh again.
+
+### Verifying the JWT
+
+`ate-api-server` signs CSI actor JWTs with the cluster's actor-ID OIDC signing pool (`ATE_API_ACTOR_JWT_ISSUER`). A CSI Node plugin (or downstream STS) verifies the JWT using standard OIDC Discovery (`<issuer>/.well-known/openid-configuration` -> `jwks_uri`).
+
+| Claim | Example / Format | Notes |
+| :--- | :--- | :--- |
+| `iss` | `https://idp.example.com` | Substrate's actor-ID JWT issuer (`ATE_API_ACTOR_JWT_ISSUER`). |
+| `sub` | `worker-for-actor/<atespace>/<actorName>` | Distinguishes node-held worker-for-actor tokens from an actor's own `actor/<atespace>/<actorName>` tokens. |
+| `aud` | `["api://AzureADTokenExchange"]` | Always a single-element audience matching the driver's effective `actorToken` audience; `ate-api-server` rejects bundled or mismatched audiences, and mints a token for this audience only for a named CSI driver, so the token always carries `csiDriver` and `volumeIds`. |
+| `exp` / `nbf` / `iat` / `jti` | 1-hour lifetime (`nbf = iat - 5m`) | Standard RFC 7519 validity and unique token ID claims. |
+| `worker-for-actor.ate.dev.atespace` | `"team-a"` | Actor's atespace. |
+| `worker-for-actor.ate.dev.actorName` | `"agent-1"` | Actor's name. |
+| `worker-for-actor.ate.dev.actorUID` | `"01234567-..."` | Actor's immutable UID. |
+| `worker-for-actor.ate.dev.node` | `"worker-node-1"` | Node hosting the actor when the token was minted. |
+| `worker-for-actor.ate.dev.csiDriver` | `"blob.csi.azure.com"` | Exact `CsiDriver.driverName` this token was minted for. |
+| `worker-for-actor.ate.dev.volumeIds` | `["vol-1", "vol-2"]` | Sorted, non-empty list of raw CSI `storage_volume_id` handles bound to this actor for `csiDriver` only (no `<atespace>/` prefix; `ate-api-server` refuses to mint if the actor has zero bound volumes for the driver, or if the token would be longer than 8 KiB, the most `pkg/oidcjwt` accepts. With 32 volumes on one driver that is reached at volume IDs of roughly 170 bytes). |
+
+When validating `secrets["ate.dev/actor_jwt"]` in `NodePublishVolume` (or configuring cloud STS / Workload Identity Federation trust policies), a driver must:
+
+1. Verify the JWS signature against the issuer's JWKS and validate `iss`, `aud`, `exp`, and `nbf`.
+2. Require the `"worker-for-actor.ate.dev"` claim object and `worker-for-actor/...` subject prefix (rejecting guest `actor/...` tokens carrying `"actor.ate.dev"`; use a separate identity pool if also federating Egress Gateway tokens).
+3. Verify `worker-for-actor.ate.dev.csiDriver` equals this driver's own CSI driver name and `worker-for-actor.ate.dev.node` is the Kubernetes name of the node the driver runs on.
+4. Verify `NodePublishVolumeRequest.volume_id` is listed in `worker-for-actor.ate.dev.volumeIds`.
+
+A Go driver can verify the token with [`pkg/oidcjwt`](../../pkg/oidcjwt), whose `ActorClaims` carries `CSIDriver` and `VolumeIDs`.
