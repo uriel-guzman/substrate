@@ -11431,8 +11431,10 @@ type MintWorkerActorJwtRequest struct {
 	// +k8s:required
 	// +k8s:format=k8s-uuid
 	ActorUid string `protobuf:"bytes,2,opt,name=actor_uid,json=actorUid,proto3" json:"actor_uid,omitempty"`
-	// The audiences the minted JWT is bound to. Tokens are only issued with
-	// audience bindings, so at least one is required.
+	// The audiences the minted JWT is bound to. Without csi_driver_name this
+	// must be exactly the object-store plugin's audience,
+	// "objectstore-plugin.ate.dev". With csi_driver_name it must be exactly
+	// that CsiDriver's effective audience.
 	//
 	// +k8s:required
 	// +k8s:maxItems=16 # guardrail; tokens realistically bind a handful of audiences
@@ -11443,7 +11445,8 @@ type MintWorkerActorJwtRequest struct {
 	// csi_driver_name identifies the CSI driver this JWT is minted for. When set,
 	// ate-api-server checks that the registered CsiDriver configures actor_token,
 	// requires audiences to contain only that driver's effective audience, and
-	// stamps csiDriver and volumeIds in the worker-for-actor.ate.dev claim.
+	// stamps csiDriver and volumeIds in the worker-for-actor.ate.dev claim. A
+	// token for a CSI driver's audience is minted no other way.
 	//
 	// +k8s:optional
 	// +k8s:maxLength=63

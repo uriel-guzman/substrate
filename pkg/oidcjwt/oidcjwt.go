@@ -88,6 +88,15 @@ type ActorClaims struct {
 	ActorName string
 	ActorUID  string
 	Node      string
+
+	// CSIDriver is the CSI driver a KindWorkerForActor token was minted for.
+	// It is empty on every other token, including one minted for a snapshot
+	// transfer. A CSI driver must refuse a token whose CSIDriver is not its
+	// own name.
+	CSIDriver string
+	// VolumeIDs are the CSI volume IDs the actor has on CSIDriver, sorted.
+	// Set together with CSIDriver.
+	VolumeIDs []string
 }
 
 // Claims contains the verified standard JWT claims and Substrate actor claims.
@@ -231,6 +240,8 @@ func (v *Verifier) Verify(ctx context.Context, rawJWT string) (*Claims, error) {
 		ActorName: sub.ActorName,
 		ActorUID:  sub.ActorUID,
 		Node:      sub.Node,
+		CSIDriver: sub.CSIDriver,
+		VolumeIDs: sub.VolumeIDs,
 	}
 
 	return &Claims{

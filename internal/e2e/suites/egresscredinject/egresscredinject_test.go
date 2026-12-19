@@ -35,6 +35,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/internal/actoridjwt"
 	"go.ate.dev/substrate/internal/e2e"
@@ -432,7 +433,7 @@ func checkActorJWT(t *testing.T, jwt string, actor *ateapi.ResourceMetadata) {
 		t.Errorf("actor JWT lives %vs (exp - iat), want %ds", got, actorJWTLifetime)
 	}
 	want := actoridjwt.WireSubstrateClaims{Atespace: actor.GetAtespace(), ActorName: actor.GetName(), ActorUID: actor.GetUid()}
-	if kind, got, ok := claims.Substrate(); !ok || kind != actoridjwt.KindActor || *got != want {
+	if kind, got, ok := claims.Substrate(); !ok || kind != actoridjwt.KindActor || cmp.Diff(want, *got) != "" {
 		t.Errorf("actor JWT payload is %s, want only an actor.ate.dev claim of %+v", payload, want)
 	}
 }
