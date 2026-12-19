@@ -1619,6 +1619,40 @@ func TestValidateVolume(t *testing.T) {
 				e.MountOptions = []string{" ro"}
 			}),
 			want: field.ErrorList{field.Invalid(extPath.Child("mount_options").Index(0), nil, "")},
+		}, {
+			name: "external: valid actor_token_audience",
+			obj: external(func(e *ateletpb.ExternalVolumeSource) {
+				e.ActorTokenAudience = "api://AzureADTokenExchange"
+			}),
+		}, {
+			name: "external: 512-char actor_token_audience (at bound)",
+			obj: external(func(e *ateletpb.ExternalVolumeSource) {
+				e.ActorTokenAudience = strings.Repeat("a", 512)
+			}),
+		}, {
+			name: "external: 513-char actor_token_audience",
+			obj: external(func(e *ateletpb.ExternalVolumeSource) {
+				e.ActorTokenAudience = strings.Repeat("a", 513)
+			}),
+			want: field.ErrorList{field.TooLong(extPath.Child("actor_token_audience"), nil, 512).WithOrigin("maxLength")},
+		}, {
+			name: "external: reserved objectstore-plugin actor_token_audience",
+			obj: external(func(e *ateletpb.ExternalVolumeSource) {
+				e.ActorTokenAudience = "objectstore-plugin.ate.dev"
+			}),
+			want: field.ErrorList{field.Invalid(extPath.Child("actor_token_audience"), nil, "")},
+		}, {
+			name: "external: actor_token_audience with control character",
+			obj: external(func(e *ateletpb.ExternalVolumeSource) {
+				e.ActorTokenAudience = "aud\nline"
+			}),
+			want: field.ErrorList{field.Invalid(extPath.Child("actor_token_audience"), nil, "")},
+		}, {
+			name: "external: actor_token_audience with DEL control character",
+			obj: external(func(e *ateletpb.ExternalVolumeSource) {
+				e.ActorTokenAudience = "aud\x7f"
+			}),
+			want: field.ErrorList{field.Invalid(extPath.Child("actor_token_audience"), nil, "")},
 		},
 
 		// ImageVolumeSource.

@@ -93,6 +93,10 @@ func ValidateCustom_ExternalVolumeSource_MountOptions(_ context.Context, _ opera
 	return resources.ValidateMountOptions(fldPath, value)
 }
 
+func ValidateCustom_ExternalVolumeSource_ActorTokenAudience(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
+	return resources.ValidateCSIActorTokenAudience(fldPath, *value)
+}
+
 func ValidateCustom_ImageVolumeSource_Reference(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
 	return resources.ValidatePinnedImage(fldPath, *value)
 }
