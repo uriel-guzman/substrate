@@ -39,7 +39,11 @@ import (
 // externalVolumeGroups. A driver that supports VOLUME_MOUNT_GROUP gets that
 // group at mount. Otherwise atelet sets it on the volume's top directory, and
 // logs a warning if that fails.
-func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volumes []*ateletpb.Volume, groups map[string]uint32) error {
+//
+// For volumes whose CSI driver opts into per-actor worker JWTs (signaled by a
+// non-empty actor_token_audience), mountExternalVolumes mints a driver-scoped
+// JWT and attaches it to MountVolumeRequest.
+func (s *Atelet) mountExternalVolumes(ctx context.Context, actor actorRef, volumes []*ateletpb.Volume, groups map[string]uint32) error {
 	for _, vol := range volumes {
 		// Given that external volumes has been in the codebase for a while and
 		// its preview-ness is solely around the API, and that the impact of
@@ -55,7 +59,7 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volu
 		// NodePublishVolume if the target path already exists. The CO only
 		// guarantees the parent volumes/ dir, which Run and Restore create
 		// via actordirs.ResetActorDirsKeepingVolumes before publishing.
-		hostPath := ateletpath.ExternalVolumeHostPath(actorUID, vol.GetName())
+		hostPath := ateletpath.ExternalVolumeHostPath(actor.uid, vol.GetName())
 		slog.InfoContext(ctx, "Mounting volume", slog.String("volume_id", ext.GetStorageVolumeId()), slog.String("host_path", hostPath), slog.String("driver_name", ext.GetDriverName()))
 		plugin, err := s.getPlugin(ctx, ext.GetDriverName())
 		if err != nil {
@@ -73,7 +77,17 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volu
 			req.VolumeMountGroup = strconv.FormatUint(uint64(gid), 10)
 			setGroup = false
 		}
+		if audience := ext.GetActorTokenAudience(); audience != "" {
+			actorToken, err := s.workerCSIActorJWT(ctx, actor, ext.GetDriverName(), audience)
+			if err != nil {
+				return csiMintError(ext.GetStorageVolumeId(), ext.GetDriverName(), err)
+			}
+			req.ActorJWT = actorToken.jwt
+		}
 		if err := plugin.MountVolume(ctx, req); err != nil {
+			if req.ActorJWT != "" {
+				return csiTokenPublishError("mount", ext.GetStorageVolumeId(), ext.GetDriverName(), err)
+			}
 			return fmt.Errorf("failed to mount volume %q to %q: %w", ext.GetStorageVolumeId(), hostPath, err)
 		}
 		if setGroup {
@@ -86,6 +100,32 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actorUID string, volu
 		}
 	}
 	return nil
+}
+
+// csiMintError is the error a mount fails with when it cannot mint the
+// volume's actor JWT. An ate-api-server that could not be reached is
+// Unavailable, so the control plane retries the Run or Restore instead of
+// crashing the actor. The volumes mounted so far stay mounted for that retry,
+// as they do when the worker is unavailable.
+func csiMintError(volumeID, driverName string, err error) error {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return apierror.Unavailable("failed to mint actor JWT for volume %q (driver %q): %w", volumeID, driverName, err)
+	}
+	return fmt.Errorf("failed to mint actor JWT for volume %q (driver %q): %w", volumeID, driverName, err)
+}
+
+// csiTokenPublishError replaces a CSI driver's error for a publish that carried
+// an actor JWT with one that keeps its gRPC code and drops its message. A
+// driver may quote its request, secrets included, in an error, and atelet's
+// errors reach its log, ate-api-server and the actor's crash message.
+// pluginCallError does the same for the object-store plugin.
+func csiTokenPublishError(op, volumeID, driverName string, err error) error {
+	code := status.Code(err)
+	if code == codes.Unknown {
+		code = status.FromContextError(err).Code() // a context error that is not a status
+	}
+	return status.Errorf(code, "CSI driver %q failed to %s volume %q (%s)", driverName, op, volumeID, code)
 }
 
 // externalVolumeModeBits are the mode bits atelet adds to an external volume's
