@@ -155,6 +155,12 @@ func (p *MockVolumePlugin) MountVolume(ctx context.Context, req MountVolumeReque
 	return nil
 }
 
+// RepublishVolume is a no-op for the mock plugin.
+func (p *MockVolumePlugin) RepublishVolume(ctx context.Context, req MountVolumeRequest) error {
+	slog.InfoContext(ctx, "MockVolumePlugin.RepublishVolume", slog.String("volumeID", req.VolumeID), slog.String("targetPath", req.TargetPath))
+	return nil
+}
+
 // SupportsVolumeMountGroup reports false, so atelet sets the group itself.
 func (p *MockVolumePlugin) SupportsVolumeMountGroup() bool {
 	return false

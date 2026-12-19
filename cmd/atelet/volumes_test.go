@@ -80,6 +80,10 @@ func (f *fakeWorkerPlugin) MountVolume(ctx context.Context, req volume.MountVolu
 	return nil
 }
 
+func (f *fakeWorkerPlugin) RepublishVolume(context.Context, volume.MountVolumeRequest) error {
+	return nil
+}
+
 func (f *fakeWorkerPlugin) UnmountVolume(ctx context.Context, volumeID string, targetPath string) error {
 	f.unmounted = append(f.unmounted, volumeID)
 	if f.unmountErrs != nil {
