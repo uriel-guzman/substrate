@@ -149,9 +149,11 @@ func appendExternalVolumes(workloadSpec *ateletpb.WorkloadSpec, template *ateapi
 				continue
 			}
 			var csi *ateapi.CsiVolumeStatus
+			var actorTokenAudience string
 			for _, actorVol := range volumes {
 				if actorVol.name == vol.GetName() {
 					csi = actorVol.csi
+					actorTokenAudience = actorVol.actorTokenAudience
 					break
 				}
 			}
@@ -161,11 +163,12 @@ func appendExternalVolumes(workloadSpec *ateletpb.WorkloadSpec, template *ateapi
 			workloadSpec.Volumes = append(workloadSpec.Volumes, &ateletpb.Volume{
 				Name: vol.GetName(),
 				External: &ateletpb.ExternalVolumeSource{
-					StorageVolumeId: csi.GetVolumeId(),
-					DriverName:      csi.GetDriverName(),
-					VolumeContext:   csi.GetVolumeContext(),
-					PublishContext:  volumePublishContexts[vol.GetName()],
-					MountOptions:    csi.GetMountOptions(),
+					StorageVolumeId:    csi.GetVolumeId(),
+					DriverName:         csi.GetDriverName(),
+					VolumeContext:      csi.GetVolumeContext(),
+					PublishContext:     volumePublishContexts[vol.GetName()],
+					MountOptions:       csi.GetMountOptions(),
+					ActorTokenAudience: actorTokenAudience,
 				},
 			})
 		}

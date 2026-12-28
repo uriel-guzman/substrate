@@ -2276,6 +2276,105 @@ func TestResumeActor_AteletWireRequest(t *testing.T) {
 	}
 }
 
+func TestEnsureAteletRestored_ActorTokenAudience(t *testing.T) {
+	ctx := t.Context()
+	actorRef := resources.ActorRef{Atespace: "team-a", Name: "id1"}
+	tmpl := &ateapi.ActorTemplate{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "team-a", Name: "tmpl1", Uid: "tmpl-uid"},
+		Containers: []*ateapi.Container{{
+			Name: "main",
+			VolumeMounts: []*ateapi.VolumeMount{
+				{Name: "v-enabled", MountPath: "/mnt/a"},
+				{Name: "v-disabled", MountPath: "/mnt/b"},
+			},
+		}},
+		Volumes: []*ateapi.Volume{
+			{Name: "v-enabled", External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{}}},
+			{Name: "v-disabled", External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{}}},
+			{Name: "v-unmounted", External: &ateapi.ExternalVolumeSource{Template: &ateapi.ExternalVolumeTemplate{}}},
+		},
+	}
+	volumes := []actorVolume{
+		{name: "v-enabled", csi: &ateapi.CsiVolumeStatus{VolumeId: "id-1", DriverName: "sts.csi.example.com"}},
+		{name: "v-disabled", csi: &ateapi.CsiVolumeStatus{VolumeId: "id-2", DriverName: "plain.csi.example.com"}},
+		{name: "v-unmounted", csi: &ateapi.CsiVolumeStatus{VolumeId: "id-3", DriverName: "unmounted.csi.example.com"}},
+	}
+	newActor := func(snap *ateapi.Snapshot) *ateapi.Actor {
+		a := &ateapi.Actor{
+			Metadata: &ateapi.ResourceMetadata{Atespace: "team-a", Name: "id1", Uid: "actor-uid"},
+			Status: &ateapi.ActorStatus{
+				State:            ateapi.ActorState_ACTOR_STATE_RESUMING,
+				WorkerAssignment: wireTestAssignment(),
+			},
+		}
+		if snap != nil {
+			a.Status.Snapshots = []*ateapi.Snapshot{snap}
+		}
+		return a
+	}
+
+	snap := newDurableSnapshot(1, ateapi.SnapshotOwner_SNAPSHOT_OWNER_ACTOR, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, "tmpl-uid", "snap-1", someActorSnapshotURI(t, testStorageLocation, "team-a", "snap-1"), ateapi.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED)
+	for _, tc := range []struct {
+		name string
+		snap *ateapi.Snapshot
+	}{
+		{name: "RunRequest"},
+		{name: "RestoreRequest", snap: snap},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &fakeCSIDriverStore{
+				drivers: map[string]*ateapi.CsiDriver{
+					"sts.csi.example.com": {
+						DriverName: "sts.csi.example.com",
+						ActorToken: &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "api://AzureADTokenExchange"},
+					},
+					"plain.csi.example.com": {DriverName: "plain.csi.example.com"},
+				},
+			}
+			fake := &capturingAtelet{}
+			w := &ActorWorkflow{gates: testGates, store: st, dialer: newNodeAteletDialer(t, fake)}
+			if _, _, _, err := w.ensureAteletRestored(ctx, actorRef, newActor(tc.snap), tmpl, volumes, nil); err != nil {
+				t.Fatalf("ensureAteletRestored: %v", err)
+			}
+			restore, run := fake.requests()
+			var spec *ateletpb.WorkloadSpec
+			if tc.snap == nil {
+				if run == nil || restore != nil {
+					t.Fatalf("requests = (restore=%v, run=%v), want Run only", restore, run)
+				}
+				spec = run.GetSpec()
+			} else {
+				if restore == nil || run != nil {
+					t.Fatalf("requests = (restore=%v, run=%v), want Restore only", restore, run)
+				}
+				spec = restore.GetSpec()
+			}
+			gotAud := map[string]string{}
+			for _, v := range spec.GetVolumes() {
+				gotAud[v.GetName()] = v.GetExternal().GetActorTokenAudience()
+			}
+			wantAud := map[string]string{"v-enabled": "api://AzureADTokenExchange", "v-disabled": ""}
+			if diff := cmp.Diff(wantAud, gotAud); diff != "" {
+				t.Errorf("ActorTokenAudience mismatch (-want +got):\n%s", diff)
+			}
+			for _, q := range st.queried {
+				if q == "unmounted.csi.example.com" {
+					t.Errorf("queried unmounted driver %q; want skipped", q)
+				}
+			}
+		})
+	}
+
+	t.Run("store error aborts before dialing atelet", func(t *testing.T) {
+		wantErr := errors.New("db unavailable")
+		st := &fakeCSIDriverStore{err: wantErr}
+		w := &ActorWorkflow{gates: testGates, store: st} // nil dialer panics if reached
+		if _, _, _, err := w.ensureAteletRestored(ctx, actorRef, newActor(nil), tmpl, volumes[:1], nil); !errors.Is(err, wantErr) {
+			t.Fatalf("ensureAteletRestored error = %v, want %v", err, wantErr)
+		}
+	})
+}
+
 // publishContextVolumePlugin records AttachVolume requests and hands back a
 // fixed publish context, standing in for a driver whose node plugin needs
 // attachment metadata.

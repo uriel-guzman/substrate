@@ -795,6 +795,34 @@ func checkVolumesAttachable(volumes []actorVolume) error {
 	return nil
 }
 
+// attachActorTokenAudiences populates actorTokenAudience on each provisioned
+// volume by reading each distinct driver_name's CsiDriver once per call.
+func (w *ActorWorkflow) attachActorTokenAudiences(ctx context.Context, volumes []actorVolume) ([]actorVolume, error) {
+	if len(volumes) == 0 {
+		return volumes, nil
+	}
+	out := slices.Clone(volumes)
+	seen := make(map[string]string)
+	for i := range out {
+		driverName := out[i].csi.GetDriverName()
+		if driverName == "" {
+			continue
+		}
+		aud, ok := seen[driverName]
+		if !ok {
+			driver, err := w.store.GetCSIDriverByDriverName(ctx, driverName)
+			if err == nil {
+				aud = resources.CSIDriverActorTokenAudience(driver)
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return nil, fmt.Errorf("failed to resolve CsiDriver %q for actor token audience: %w", driverName, err)
+			}
+			seen[driverName] = aud
+		}
+		out[i].actorTokenAudience = aud
+	}
+	return out, nil
+}
+
 // ensureAteletRestored brings the workload up on the assigned worker:
 // restoring snapshotToResume, or cold-booting from the template spec when the
 // actor has no snapshot. Each call starts a new activation, including when a
@@ -805,6 +833,11 @@ func (w *ActorWorkflow) ensureAteletRestored(ctx context.Context, actorRef resou
 
 	// A re-entered resume skips assignWorkerAttempt, which checks this too.
 	if err := checkSnapshotUpload(actorRef, actor); err != nil {
+		return tele, 0, "", err
+	}
+
+	volumes, err = w.attachActorTokenAudiences(ctx, getMountedActorVolumes(ctx, volumes, actorTemplate))
+	if err != nil {
 		return tele, 0, "", err
 	}
 
