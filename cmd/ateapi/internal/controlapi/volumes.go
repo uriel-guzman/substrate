@@ -52,9 +52,12 @@ type externalVolumeGetter interface {
 
 // actorVolume is one of an actor's external volumes with the CSI volume its
 // ExternalVolume records. csi is nil until the volume is provisioned.
+// actorTokenAudience is the configured per-actor JWT audience when the volume's
+// CsiDriver enables actor_token, populated before sending a workload spec.
 type actorVolume struct {
-	name string
-	csi  *ateapi.CsiVolumeStatus
+	name               string
+	csi                *ateapi.CsiVolumeStatus
+	actorTokenAudience string
 }
 
 // templateHasExternalVolumes reports whether template provisions any external
