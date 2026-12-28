@@ -268,7 +268,7 @@ func TestMintErrorCodeThroughAtelet(t *testing.T) {
 			return s.uploadExternalCheckpoint(ctx, validCheckpointRequest(), dir, &rec)
 		}},
 	}
-	for _, mint := range []codes.Code{codes.Unavailable, codes.NotFound, codes.Aborted, codes.Internal} {
+	for _, mint := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded, codes.NotFound, codes.Aborted, codes.Internal} {
 		for _, tr := range transfers {
 			t.Run(mint.String()+"/"+tr.name, func(t *testing.T) {
 				want := codes.Internal

@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -26,29 +27,45 @@ import (
 	"go.ate.dev/substrate/internal/objectstoreplugin/actorauthz"
 )
 
-// actorRef identifies the actor a transfer is for, as atelet's RPCs carry it.
+// actorRef identifies the actor a transfer or volume mount is for, as atelet's
+// RPCs carry it.
 type actorRef struct {
 	atespace, name, uid string
 }
 
 const (
-	// workerActorJWTRefreshMargin is the least remaining life a cached JWT is used
-	// with. The JWT only has to be valid when the node plugin exchanges it,
-	// not for the duration of a transfer.
+	// workerActorJWTRefreshMargin is the least remaining life a cached snapshot
+	// JWT is used with. The JWT only has to be valid when the node plugin
+	// exchanges it, not for the duration of a transfer.
 	workerActorJWTRefreshMargin = 5 * time.Minute
-	// workerActorJWTCacheSize bounds the per-actor cache. A miss costs one mint,
-	// never correctness.
+	// csiActorJWTMinRemaining is the fallback remaining life for a cached CSI
+	// JWT when its lifetime cannot be derived from issuedAt and expiry (25% of
+	// the 1h worker-for-actor JWT lifetime).
+	csiActorJWTMinRemaining = 15 * time.Minute
+	// workerActorJWTCacheSize bounds the cache of (actorUID, scopeKey, isCSI)
+	// entries. A miss costs one mint, never correctness.
 	workerActorJWTCacheSize = 10_000
 )
 
+type workerActorJWTKey struct {
+	actorUID string
+	scopeKey string
+	isCSI    bool
+}
+
 type cachedWorkerActorJWT struct {
-	jwt    string
-	expiry time.Time
+	jwt       string
+	audience  string
+	volumeIDs []string
+	issuedAt  time.Time
+	expiry    time.Time
 }
 
 // workerActorJWTs mints worker-for-actor JWTs through ate-api-server and caches
-// them per actor UID. The node plugin trades one for storage credentials
-// scoped to the actor, so atelet sends one with every snapshot transfer.
+// them keyed by (actorUID, scopeKey, isCSI): the object-store audience for
+// snapshot transfers, and the CSI driver name for CSI volume mounts. Each entry
+// records the audience and sorted volume IDs it was minted with so a lookup
+// whose audience or volume set changed misses and replaces the entry.
 type workerActorJWTs struct {
 	workers ateapi.WorkerServiceClient
 	now     func() time.Time
@@ -59,41 +76,111 @@ func newWorkerActorJWTs(workers ateapi.WorkerServiceClient) *workerActorJWTs {
 	return &workerActorJWTs{workers: workers, now: time.Now, cache: lru.New(workerActorJWTCacheSize)}
 }
 
-// get returns a JWT for the actor. The cache serves it while more than
+// get returns a snapshot JWT for the actor. The cache serves it while more than
 // workerActorJWTRefreshMargin remains, otherwise ate-api-server mints a new
 // one. A mint failure comes back as a gRPC status with the code a plugin
 // failure would carry, so the transfer helpers handle both the same way:
-//   - Unavailable: ate-api-server could not be reached. Kept, so the callers
-//     that retry a transfer do.
-//   - FailedPrecondition: the actor is not this node's to transfer for, which
-//     the mint reports as NotFound or Aborted. Renamed because callers read
-//     NotFound from a transfer as a missing snapshot object.
+//   - Unavailable: ate-api-server could not be reached. Kept for callers that
+//     retry.
+//   - DeadlineExceeded: preserved for CSI callers and background snapshot
+//     uploads; fetchSnapshotFiles and PromoteSnapshot only retry Unavailable.
+//   - FailedPrecondition: the actor cannot mint on this node or requested an
+//     unbound volume (NotFound, Aborted, or FailedPrecondition). Renamed from
+//     NotFound because transfer callers read NotFound as a missing snapshot.
 //   - Internal: anything else, including an empty JWT in the response.
 func (j *workerActorJWTs) get(ctx context.Context, actor actorRef) (string, error) {
-	if v, ok := j.cache.Get(actor.uid); ok {
-		if c := v.(cachedWorkerActorJWT); c.expiry.Sub(j.now()) > workerActorJWTRefreshMargin {
-			return c.jwt, nil
+	key := workerActorJWTKey{actorUID: actor.uid, scopeKey: actorauthz.Audience}
+	tok, err := j.getScoped(ctx, actor, key, actorauthz.Audience, nil, func(cachedWorkerActorJWT) time.Duration {
+		return workerActorJWTRefreshMargin
+	})
+	if err != nil {
+		return "", err
+	}
+	return tok.jwt, nil
+}
+
+// csiCacheMinRemaining returns 25% of a cached token's lifetime (15m for a 1h
+// token), falling back to csiActorJWTMinRemaining if no positive lifetime was
+// recorded.
+func csiCacheMinRemaining(c cachedWorkerActorJWT) time.Duration {
+	if !c.issuedAt.IsZero() {
+		if lifetime := c.expiry.Sub(c.issuedAt); lifetime > 0 {
+			return lifetime / 4
 		}
 	}
+	return csiActorJWTMinRemaining
+}
+
+func normalizeVolumeIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := slices.Clone(ids)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// getForCSI returns a CSI-scoped JWT for (actor, driverName) matching audience
+// and the sorted unique volumeIDs, reusing a cached token while more than 25%
+// of its lifetime remains.
+func (j *workerActorJWTs) getForCSI(ctx context.Context, actor actorRef, driverName, audience string, volumeIDs []string) (cachedWorkerActorJWT, error) {
+	key := workerActorJWTKey{actorUID: actor.uid, scopeKey: driverName, isCSI: true}
+	return j.getScoped(ctx, actor, key, audience, normalizeVolumeIDs(volumeIDs), csiCacheMinRemaining)
+}
+
+func (j *workerActorJWTs) getScoped(ctx context.Context, actor actorRef, key workerActorJWTKey, audience string, volumeIDs []string, minRemaining func(cachedWorkerActorJWT) time.Duration) (cachedWorkerActorJWT, error) {
+	if v, ok := j.cache.Get(key); ok {
+		c := v.(cachedWorkerActorJWT)
+		if c.audience == audience && slices.Equal(c.volumeIDs, volumeIDs) && c.expiry.Sub(j.now()) > minRemaining(c) {
+			c.volumeIDs = slices.Clone(c.volumeIDs)
+			return c, nil
+		}
+	}
+	return j.mintAndCache(ctx, actor, key, audience, volumeIDs)
+}
+
+func (j *workerActorJWTs) mintAndCache(ctx context.Context, actor actorRef, key workerActorJWTKey, audience string, volumeIDs []string) (cachedWorkerActorJWT, error) {
+	if key.isCSI && (len(volumeIDs) == 0 || slices.Contains(volumeIDs, "")) {
+		return cachedWorkerActorJWT{}, status.Errorf(codes.InvalidArgument, "CSI actor JWT for driver %q requires non-empty volume IDs", key.scopeKey)
+	}
+	now := j.now()
 	resp, err := j.workers.MintWorkerActorJwt(ctx, &ateapi.MintWorkerActorJwtRequest{
 		Actor:     &ateapi.ObjectRef{Atespace: actor.atespace, Name: actor.name},
 		ActorUid:  actor.uid,
-		Audiences: []string{actorauthz.Audience},
+		Audiences: []string{audience},
+		VolumeIds: slices.Clone(volumeIDs),
 	})
 	switch status.Code(err) {
 	case codes.OK:
 	case codes.Unavailable:
-		return "", status.Errorf(codes.Unavailable, "while minting the actor JWT for %s/%s: %s", actor.atespace, actor.name, status.Convert(err).Message())
-	case codes.NotFound, codes.Aborted:
-		return "", status.Errorf(codes.FailedPrecondition, "actor %s/%s cannot be transferred from this node: %s", actor.atespace, actor.name, status.Convert(err).Message())
+		return cachedWorkerActorJWT{}, status.Errorf(codes.Unavailable, "while minting the actor JWT for %s/%s: %s", actor.atespace, actor.name, status.Convert(err).Message())
+	case codes.DeadlineExceeded:
+		return cachedWorkerActorJWT{}, status.Errorf(codes.DeadlineExceeded, "while minting the actor JWT for %s/%s: %s", actor.atespace, actor.name, status.Convert(err).Message())
+	case codes.NotFound, codes.Aborted, codes.FailedPrecondition:
+		return cachedWorkerActorJWT{}, status.Errorf(codes.FailedPrecondition, "while minting the actor JWT for %s/%s: %s", actor.atespace, actor.name, status.Convert(err).Message())
 	default:
-		return "", status.Errorf(codes.Internal, "while minting the actor JWT for %s/%s: %s", actor.atespace, actor.name, status.Convert(err).Message())
+		return cachedWorkerActorJWT{}, status.Errorf(codes.Internal, "while minting the actor JWT for %s/%s: %s", actor.atespace, actor.name, status.Convert(err).Message())
 	}
 	if resp.GetActorJwt() == "" {
-		return "", status.Errorf(codes.Internal, "ate-api-server minted an empty actor JWT for %s/%s", actor.atespace, actor.name)
+		return cachedWorkerActorJWT{}, status.Errorf(codes.Internal, "ate-api-server minted an empty actor JWT for %s/%s", actor.atespace, actor.name)
 	}
-	j.cache.Add(actor.uid, cachedWorkerActorJWT{jwt: resp.GetActorJwt(), expiry: resp.GetExpireTime().AsTime()})
-	return resp.GetActorJwt(), nil
+	var expiry time.Time
+	if ts := resp.GetExpireTime(); ts != nil {
+		expiry = ts.AsTime()
+	}
+	if key.isCSI && !expiry.After(now) {
+		return cachedWorkerActorJWT{}, status.Errorf(codes.Internal, "ate-api-server minted CSI actor JWT for %s/%s (driver %q) with non-future expire_time %v", actor.atespace, actor.name, key.scopeKey, expiry)
+	}
+	entry := cachedWorkerActorJWT{
+		jwt:       resp.GetActorJwt(),
+		audience:  audience,
+		volumeIDs: volumeIDs,
+		issuedAt:  now,
+		expiry:    expiry,
+	}
+	j.cache.Add(key, entry)
+	entry.volumeIDs = slices.Clone(entry.volumeIDs)
+	return entry, nil
 }
 
 // workerActorJWT is the JWT a transfer for actor carries.
@@ -102,4 +189,12 @@ func (s *Atelet) workerActorJWT(ctx context.Context, actor actorRef) (string, er
 		return "", status.Error(codes.Internal, "actor JWT source is not configured")
 	}
 	return s.workerActorJWTs.get(ctx, actor)
+}
+
+// workerCSIActorJWT returns the CSI-scoped JWT for an actor and CSI driver.
+func (s *Atelet) workerCSIActorJWT(ctx context.Context, actor actorRef, driverName, audience string, volumeIDs []string) (cachedWorkerActorJWT, error) {
+	if s.workerActorJWTs == nil {
+		return cachedWorkerActorJWT{}, status.Error(codes.Internal, "actor JWT source is not configured")
+	}
+	return s.workerActorJWTs.getForCSI(ctx, actor, driverName, audience, volumeIDs)
 }

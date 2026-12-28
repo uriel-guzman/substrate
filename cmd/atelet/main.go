@@ -771,7 +771,8 @@ type Atelet struct {
 	actorDirs *actordirs.Manager
 	// actorLocks serializes lifecycle RPCs per actor.
 	actorLocks actorlock.Locks
-	// workerActorJWTs mints the JWT every snapshot transfer carries.
+	// workerActorJWTs mints worker-for-actor JWTs for snapshot transfers and
+	// CSI volumes.
 	workerActorJWTs *workerActorJWTs
 
 	// restoreFailures counts each actor's consecutive retryable worker restore
@@ -851,6 +852,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	}
 
 	actorUID := req.GetActorUid()
+	actor := actorRef{atespace: req.GetAtespace(), name: req.GetActorName(), uid: actorUID}
 	actorRef := resources.ActorRef{Atespace: req.GetAtespace(), Name: req.GetActorName()}
 
 	// The sandbox binaries are the runtime the control plane assigned the
@@ -934,7 +936,7 @@ func (s *Atelet) Run(ctx context.Context, req *ateletpb.RunRequest) (resp *atele
 	if err != nil {
 		return nil, err
 	}
-	if err := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups); err != nil {
+	if err := s.mountExternalVolumes(ctx, actor, req.GetSpec().GetVolumes(), groups); err != nil {
 		return nil, err
 	}
 
@@ -1880,7 +1882,7 @@ func (s *Atelet) Restore(ctx context.Context, req *ateletpb.RestoreRequest) (res
 		return nil, err
 	}
 	tMount := time.Now()
-	mountErr := s.mountExternalVolumes(ctx, actorUID, req.GetSpec().GetVolumes(), groups)
+	mountErr := s.mountExternalVolumes(ctx, actor, req.GetSpec().GetVolumes(), groups)
 	dMount = time.Since(tMount)
 	if mountErr != nil {
 		return nil, mountErr

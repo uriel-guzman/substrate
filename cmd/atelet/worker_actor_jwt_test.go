@@ -16,6 +16,8 @@ package main
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -113,7 +115,9 @@ func TestWorkerActorJWTs_Errors(t *testing.T) {
 		// read from a transfer as a missing snapshot object.
 		{"not this node's actor", &fakeJWTMinter{err: status.Error(codes.NotFound, "actor not found")}, codes.FailedPrecondition},
 		{"recreated actor", &fakeJWTMinter{err: status.Error(codes.Aborted, "uid changed")}, codes.FailedPrecondition},
+		{"unbound volume", &fakeJWTMinter{err: status.Error(codes.FailedPrecondition, "not bound")}, codes.FailedPrecondition},
 		{"ate-api-server down", &fakeJWTMinter{err: status.Error(codes.Unavailable, "connection refused")}, codes.Unavailable},
+		{"ate-api-server timeout", &fakeJWTMinter{err: status.Error(codes.DeadlineExceeded, "deadline exceeded")}, codes.DeadlineExceeded},
 		{"ate-api-server refuses atelet", &fakeJWTMinter{err: status.Error(codes.Unauthenticated, "bad cert")}, codes.Internal},
 		{"empty token", &fakeJWTMinter{jwt: "", expiry: time.Now().Add(time.Hour)}, codes.Internal},
 	} {
@@ -176,4 +180,204 @@ func TestTransfersStopWhenTheMintFails(t *testing.T) {
 	if len(plugin.fetches) != 0 {
 		t.Fatal("the plugin was called without a JWT")
 	}
+}
+
+func TestWorkerActorJWTs_CSICacheKeyingAndMinRemaining(t *testing.T) {
+	now := time.Date(2026, 10, 16, 10, 0, 0, 0, time.UTC)
+	clock := now
+	seq := 0
+	minter := &dynamicJWTMinter{
+		mint: func(in *ateapi.MintWorkerActorJwtRequest) (string, time.Time, error) {
+			seq++
+			return in.GetAudiences()[0] + ":" + strings.Join(in.GetVolumeIds(), ",") + ":" + string(rune('0'+seq)), clock.Add(time.Hour), nil
+		},
+	}
+	j := newWorkerActorJWTs(minter)
+	j.now = func() time.Time { return clock }
+
+	// Snapshot token and CSI drivers (including one matching actorauthz.Audience
+	// or two sharing an STS audience) get distinct cache entries.
+	snapJWT, err := j.get(t.Context(), testActor)
+	if err != nil {
+		t.Fatalf("get snapshot JWT: %v", err)
+	}
+	drvAJWT, err := j.getForCSI(t.Context(), testActor, "drv-a.csi.example.com", "api://AzureADTokenExchange", []string{"v2", "v1"})
+	if err != nil {
+		t.Fatalf("getForCSI drv-a: %v", err)
+	}
+	drvBJWT, err := j.getForCSI(t.Context(), testActor, "drv-b.csi.example.com", "api://AzureADTokenExchange", []string{"v3"})
+	if err != nil {
+		t.Fatalf("getForCSI drv-b: %v", err)
+	}
+	drvSameName, err := j.getForCSI(t.Context(), testActor, actorauthz.Audience, actorauthz.Audience, []string{"v4"})
+	if err != nil {
+		t.Fatalf("getForCSI same-name driver: %v", err)
+	}
+	if snapJWT == drvAJWT.jwt || drvAJWT.jwt == drvBJWT.jwt || snapJWT == drvSameName.jwt {
+		t.Fatalf("expected distinct cached tokens per scope, got snap=%q drvA=%q drvB=%q same=%q", snapJWT, drvAJWT.jwt, drvBJWT.jwt, drvSameName.jwt)
+	}
+	if want := []string{"v1", "v2"}; !slices.Equal(minter.requests()[1].GetVolumeIds(), want) {
+		t.Fatalf("drv-a volume_ids = %v, want sorted %v", minter.requests()[1].GetVolumeIds(), want)
+	}
+	if len(minter.requests()) != 4 {
+		t.Fatalf("mint count = %d, want 4", len(minter.requests()))
+	}
+
+	// Same volume set in a different order with duplicates hits the cache.
+	if got, err := j.getForCSI(t.Context(), testActor, "drv-a.csi.example.com", "api://AzureADTokenExchange", []string{"v1", "v2", "v1"}); err != nil || got.jwt != drvAJWT.jwt {
+		t.Fatalf("cached drv-a = %q, %v; want %q", got.jwt, err, drvAJWT.jwt)
+	}
+	if len(minter.requests()) != 4 {
+		t.Fatalf("mint count after cache hit = %d, want 4", len(minter.requests()))
+	}
+
+	// Changing audience misses and replaces the existing cache slot for drv-a.
+	drvANewAud, err := j.getForCSI(t.Context(), testActor, "drv-a.csi.example.com", "https://sts.example.com/new", []string{"v1", "v2"})
+	if err != nil {
+		t.Fatalf("getForCSI drv-a new audience: %v", err)
+	}
+	if drvANewAud.jwt == drvAJWT.jwt || j.cache.Len() != 4 {
+		t.Fatalf("after audience change jwt=%q cache.Len=%d, want new jwt and len 4", drvANewAud.jwt, j.cache.Len())
+	}
+
+	// Changing volume IDs misses and replaces the existing cache slot for drv-a.
+	drvANewVols, err := j.getForCSI(t.Context(), testActor, "drv-a.csi.example.com", "https://sts.example.com/new", []string{"v1"})
+	if err != nil {
+		t.Fatalf("getForCSI drv-a new volume_ids: %v", err)
+	}
+	if drvANewVols.jwt == drvANewAud.jwt || j.cache.Len() != 4 {
+		t.Fatalf("after volume_ids change jwt=%q cache.Len=%d, want new jwt and len 4", drvANewVols.jwt, j.cache.Len())
+	}
+
+	// Advance 50m (10m remaining): snapshot (>5m margin) still hits cache,
+	// whereas CSI (<15m = 25% of 1h) re-mints.
+	clock = now.Add(50 * time.Minute)
+	if got, err := j.get(t.Context(), testActor); err != nil || got != snapJWT {
+		t.Fatalf("snapshot at 10m remaining = %q, %v; want cache hit %q", got, err, snapJWT)
+	}
+	if len(minter.requests()) != 6 {
+		t.Fatalf("snapshot at 10m remaining unexpectedly minted (count=%d)", len(minter.requests()))
+	}
+	drvAReminted, err := j.getForCSI(t.Context(), testActor, "drv-a.csi.example.com", "https://sts.example.com/new", []string{"v1"})
+	if err != nil {
+		t.Fatalf("getForCSI drv-a at 10m remaining: %v", err)
+	}
+	if drvAReminted.jwt == drvANewVols.jwt || len(minter.requests()) != 7 {
+		t.Fatalf("drv-a at 10m remaining = %q (mints=%d), want remint", drvAReminted.jwt, len(minter.requests()))
+	}
+}
+
+func TestWorkerActorJWTs_CSIMinRemainingScalesWithTTL(t *testing.T) {
+	now := time.Date(2026, 10, 16, 10, 0, 0, 0, time.UTC)
+	clock := now
+	seq := 0
+	minter := &dynamicJWTMinter{
+		mint: func(_ *ateapi.MintWorkerActorJwtRequest) (string, time.Time, error) {
+			seq++
+			return "short-jwt-" + string(rune('0'+seq)), clock.Add(20 * time.Minute), nil
+		},
+	}
+	j := newWorkerActorJWTs(minter)
+	j.now = func() time.Time { return clock }
+
+	first, err := j.getForCSI(t.Context(), testActor, "drv.csi.example.com", "https://sts.example.com", []string{"v1"})
+	if err != nil {
+		t.Fatalf("initial getForCSI: %v", err)
+	}
+
+	// 25% of 20m is 5m. At 14m elapsed (6m remaining), the cache still serves it.
+	clock = now.Add(14 * time.Minute)
+	if got, err := j.getForCSI(t.Context(), testActor, "drv.csi.example.com", "https://sts.example.com", []string{"v1"}); err != nil || got.jwt != first.jwt {
+		t.Fatalf("getForCSI at 6m remaining = %q, %v; want cache hit %q", got.jwt, err, first.jwt)
+	}
+	if len(minter.requests()) != 1 {
+		t.Fatalf("mint count at 6m remaining = %d, want 1", len(minter.requests()))
+	}
+
+	// At 15m elapsed (5m remaining == 25%), it re-mints.
+	clock = now.Add(15 * time.Minute)
+	second, err := j.getForCSI(t.Context(), testActor, "drv.csi.example.com", "https://sts.example.com", []string{"v1"})
+	if err != nil {
+		t.Fatalf("getForCSI at 5m remaining: %v", err)
+	}
+	if second.jwt == first.jwt || len(minter.requests()) != 2 {
+		t.Fatalf("expected remint at 25%% remaining; got %q (mints=%d)", second.jwt, len(minter.requests()))
+	}
+}
+
+func TestWorkerActorJWTs_CSIErrors(t *testing.T) {
+	for _, tc := range []struct {
+		in   codes.Code
+		want codes.Code
+	}{
+		{codes.NotFound, codes.FailedPrecondition},
+		{codes.Aborted, codes.FailedPrecondition},
+		{codes.FailedPrecondition, codes.FailedPrecondition},
+		{codes.Unavailable, codes.Unavailable},
+		{codes.DeadlineExceeded, codes.DeadlineExceeded},
+		{codes.InvalidArgument, codes.Internal},
+		{codes.Unauthenticated, codes.Internal},
+	} {
+		t.Run(tc.in.String(), func(t *testing.T) {
+			j := newWorkerActorJWTs(&fakeJWTMinter{err: status.Error(tc.in, "boom")})
+			_, err := j.getForCSI(t.Context(), testActor, "drv.csi.example.com", "https://sts.example.com", []string{"v1"})
+			if status.Code(err) != tc.want {
+				t.Fatalf("status.Code = %v (%v), want %v", status.Code(err), err, tc.want)
+			}
+		})
+	}
+	t.Run("non-future expire_time rejected", func(t *testing.T) {
+		now := time.Date(2026, 10, 16, 10, 0, 0, 0, time.UTC)
+		j := newWorkerActorJWTs(&fakeJWTMinter{jwt: "jwt-bad-exp", expiry: now})
+		j.now = func() time.Time { return now }
+		_, err := j.getForCSI(t.Context(), testActor, "drv.csi.example.com", "https://sts.example.com", []string{"v1"})
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("status.Code = %v (%v), want Internal", status.Code(err), err)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		ids  []string
+	}{
+		{"empty volume_ids", nil},
+		{"blank volume_id element", []string{"v1", ""}},
+	} {
+		t.Run(tc.name+" rejected without minting", func(t *testing.T) {
+			minter := &fakeJWTMinter{jwt: "unused", expiry: time.Now().Add(time.Hour)}
+			j := newWorkerActorJWTs(minter)
+			if _, err := j.getForCSI(t.Context(), testActor, "drv.csi.example.com", "https://sts.example.com", tc.ids); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("status.Code = %v (%v), want InvalidArgument", status.Code(err), err)
+			}
+			if len(minter.got) != 0 {
+				t.Fatalf("mint count = %d, want 0", len(minter.got))
+			}
+		})
+	}
+}
+
+type dynamicJWTMinter struct {
+	ateapi.WorkerServiceClient
+	mint func(in *ateapi.MintWorkerActorJwtRequest) (string, time.Time, error)
+
+	mu  sync.Mutex
+	got []*ateapi.MintWorkerActorJwtRequest
+}
+
+func (m *dynamicJWTMinter) MintWorkerActorJwt(_ context.Context, in *ateapi.MintWorkerActorJwtRequest, _ ...grpc.CallOption) (*ateapi.MintWorkerActorJwtResponse, error) {
+	m.mu.Lock()
+	m.got = append(m.got, in)
+	m.mu.Unlock()
+	tok, exp, err := m.mint(in)
+	if err != nil {
+		return nil, err
+	}
+	return &ateapi.MintWorkerActorJwtResponse{ActorJwt: tok, ExpireTime: timestamppb.New(exp)}, nil
+}
+
+func (m *dynamicJWTMinter) requests() []*ateapi.MintWorkerActorJwtRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*ateapi.MintWorkerActorJwtRequest, len(m.got))
+	copy(out, m.got)
+	return out
 }
