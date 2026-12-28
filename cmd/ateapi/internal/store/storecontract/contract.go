@@ -1842,6 +1842,35 @@ func runExternalVolumeContractTests(t *testing.T, setup func(t *testing.T) store
 		}
 	})
 
+	t.Run("GetExternalVolumes_Batch", func(t *testing.T) {
+		s := setup(t)
+		ctx := context.Background()
+		mustCreateAtespace(t, s, "team-a")
+		mustCreateAtespace(t, s, "team-b")
+
+		empty, err := s.GetExternalVolumes(ctx, nil)
+		if err != nil || empty == nil || len(empty) != 0 {
+			t.Fatalf("GetExternalVolumes(nil) = (%v, %v), want empty non-nil map", empty, err)
+		}
+
+		v1 := storeExternalVolume(t, s, newTestExternalVolume("team-a", "vol-1"))
+		v2 := storeExternalVolume(t, s, newTestExternalVolume("team-a", "vol-2"))
+		v3 := storeExternalVolume(t, s, newTestExternalVolume("team-b", "vol-1"))
+		r1 := resources.ExternalVolumeRef{Atespace: "team-a", Name: "vol-1"}
+		r2 := resources.ExternalVolumeRef{Atespace: "team-a", Name: "vol-2"}
+		r3 := resources.ExternalVolumeRef{Atespace: "team-b", Name: "vol-1"}
+		missing := resources.ExternalVolumeRef{Atespace: "team-a", Name: "missing"}
+
+		got, err := s.GetExternalVolumes(ctx, []resources.ExternalVolumeRef{r1, r2, r1, missing, r3})
+		if err != nil {
+			t.Fatalf("GetExternalVolumes failed: %v", err)
+		}
+		want := map[resources.ExternalVolumeRef]*ateapi.ExternalVolume{r1: v1, r2: v2, r3: v3}
+		if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+			t.Errorf("GetExternalVolumes mismatch (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("CreateExternalVolume_ReusedName", func(t *testing.T) {
 		s := setup(t)
 		ctx := context.Background()

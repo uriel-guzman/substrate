@@ -11539,7 +11539,20 @@ type MintWorkerActorJwtRequest struct {
 	// +k8s:listType=set
 	// +k8s:eachVal=+k8s:minLength=1
 	// +k8s:eachVal=+k8s:maxLength=512 # audiences are caller-defined URIs; bound only
-	Audiences     []string `protobuf:"bytes,3,rep,name=audiences,proto3" json:"audiences,omitempty"`
+	Audiences []string `protobuf:"bytes,3,rep,name=audiences,proto3" json:"audiences,omitempty"`
+	// Optional subset of the actor's bound external volume IDs
+	// (`ExternalVolume.status.csi.volume_id`) to include in the minted JWT's
+	// `worker-for-actor.ate.dev.volumeIds` claim. Every requested ID must match
+	// a provisioned ExternalVolume bound to the actor while it is `RESUMING`,
+	// `RUNNING`, or `SUSPENDING`. When empty, `volumeIds` is omitted.
+	//
+	// +k8s:optional
+	// +k8s:maxItems=32 # matches ActorStatus.external_volumes
+	// +k8s:listType=set
+	// +k8s:eachVal=+k8s:minLength=1
+	// +k8s:eachVal=+k8s:maxBytes=256 # matches CsiVolumeStatus.volume_id
+	// +k8s:eachVal=+k8s:format=ate-volume-storage-id
+	VolumeIds     []string `protobuf:"bytes,4,rep,name=volume_ids,json=volumeIds,proto3" json:"volume_ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11595,6 +11608,13 @@ func (x *MintWorkerActorJwtRequest) GetAudiences() []string {
 	return nil
 }
 
+func (x *MintWorkerActorJwtRequest) GetVolumeIds() []string {
+	if x != nil {
+		return x.VolumeIds
+	}
+	return nil
+}
+
 // Response message for MintWorkerActorJwt.
 type MintWorkerActorJwtResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -11605,8 +11625,9 @@ type MintWorkerActorJwtResponse struct {
 	// * sub: `worker-for-actor/<atespace>/<name>`.
 	// * `worker-for-actor.ate.dev`: A JSON object with the actor's `atespace`,
 	//   `actorName`, and `actorUID`, and the `node` the token was minted for,
-	//   the one hosting the actor at that moment. A relying party refuses the
-	//   token once the actor has left that node.
+	//   the one hosting the actor at that moment. When `volume_ids` is set on
+	//   the request, it also carries sorted `volumeIds`. A relying party refuses
+	//   the token once the actor has left that node.
 	//
 	// A relying party that trusts actor JWTs must not accept this token as the
 	// actor, and vice versa.
@@ -13884,11 +13905,13 @@ const file_api_ateapi_v1_ateapi_proto_rawDesc = "" +
 	"\x1bcertificate_signing_request\x18\x03 \x01(\fR\x19certificateSigningRequest\x126\n" +
 	"\x06worker\x18\x04 \x01(\v2\x1e.substrate.ateapi.v1.ObjectRefR\x06worker\"S\n" +
 	"\"MintWorkerActorCertificateResponse\x12-\n" +
-	"\x12actor_certificates\x18\x01 \x03(\fR\x11actorCertificates\"\x8c\x01\n" +
+	"\x12actor_certificates\x18\x01 \x03(\fR\x11actorCertificates\"\xab\x01\n" +
 	"\x19MintWorkerActorJwtRequest\x124\n" +
 	"\x05actor\x18\x01 \x01(\v2\x1e.substrate.ateapi.v1.ObjectRefR\x05actor\x12\x1b\n" +
 	"\tactor_uid\x18\x02 \x01(\tR\bactorUid\x12\x1c\n" +
-	"\taudiences\x18\x03 \x03(\tR\taudiences\"{\n" +
+	"\taudiences\x18\x03 \x03(\tR\taudiences\x12\x1d\n" +
+	"\n" +
+	"volume_ids\x18\x04 \x03(\tR\tvolumeIds\"{\n" +
 	"\x1aMintWorkerActorJwtResponse\x12 \n" +
 	"\tactor_jwt\x18\x01 \x01(\tB\x03\x80\x01\x01R\bactorJwt\x12;\n" +
 	"\vexpire_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +

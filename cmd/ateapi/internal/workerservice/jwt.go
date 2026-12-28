@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
@@ -67,6 +68,22 @@ func (s *Server) MintWorkerActorJwt(ctx context.Context, req *ateapi.MintWorkerA
 		return nil, apierror.Aborted("conflict; actor has been deleted and recreated")
 	}
 
+	var volumeIDs []string
+	if requested := req.GetVolumeIds(); len(requested) > 0 {
+		switch dbActor.GetStatus().GetState() {
+		case ateapi.ActorState_ACTOR_STATE_RESUMING,
+			ateapi.ActorState_ACTOR_STATE_RUNNING,
+			ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+		default:
+			return nil, apierror.NotFound("actor is not active on this node")
+		}
+		var err error
+		volumeIDs, err = s.verifyActorVolumeIDs(ctx, dbActor, requested)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// JWT timestamps have one-second resolution. Truncating keeps expire_time
 	// equal to the exp claim.
 	now := time.Now().Truncate(time.Second)
@@ -87,6 +104,7 @@ func (s *Server) MintWorkerActorJwt(ctx context.Context, req *ateapi.MintWorkerA
 			ActorName: meta.GetName(),
 			ActorUID:  meta.GetUid(),
 			Node:      caller.NodeName,
+			VolumeIDs: volumeIDs,
 		},
 	}
 	token, err := s.actorIDJWTPool.SignJWT(claims)
@@ -97,6 +115,46 @@ func (s *Server) MintWorkerActorJwt(ctx context.Context, req *ateapi.MintWorkerA
 		ActorJwt:   token,
 		ExpireTime: timestamppb.New(expiresAt),
 	}, nil
+}
+
+// verifyActorVolumeIDs checks that every ID in requested matches a provisioned
+// ExternalVolume bound to actor, returning a sorted copy of requested.
+func (s *Server) verifyActorVolumeIDs(ctx context.Context, actor *ateapi.Actor, requested []string) ([]string, error) {
+	meta := actor.GetMetadata()
+	var refs []resources.ExternalVolumeRef
+	for _, vol := range actor.GetStatus().GetExternalVolumes() {
+		ref := vol.GetExternalVolume()
+		if ref == nil {
+			continue
+		}
+		// TODO(#1637): allow cross-atespace references once shared
+		// ExternalVolume mounting enforces ReferencePolicy on actor binding.
+		if ref.GetAtespace() != meta.GetAtespace() {
+			return nil, apierror.FailedPrecondition("actor %s/%s references ExternalVolume %s/%s outside its atespace", meta.GetAtespace(), meta.GetName(), ref.GetAtespace(), ref.GetName())
+		}
+		refs = append(refs, resources.ExternalVolumeRefFromObjectRef(ref))
+	}
+	if len(refs) == 0 {
+		return nil, apierror.FailedPrecondition("actor %s/%s has no bound external volumes", meta.GetAtespace(), meta.GetName())
+	}
+	volumes, err := s.store.GetExternalVolumes(ctx, refs)
+	if err != nil {
+		return nil, fmt.Errorf("while retrieving external volumes for actor %s/%s: %w", meta.GetAtespace(), meta.GetName(), err)
+	}
+	bound := make(map[string]struct{}, len(volumes))
+	for _, ev := range volumes {
+		if id := ev.GetStatus().GetCsi().GetVolumeId(); id != "" {
+			bound[id] = struct{}{}
+		}
+	}
+	for _, id := range requested {
+		if _, ok := bound[id]; !ok {
+			return nil, apierror.FailedPrecondition("volume %q is not bound to actor %s/%s", id, meta.GetAtespace(), meta.GetName())
+		}
+	}
+	out := slices.Clone(requested)
+	slices.Sort(out)
+	return out, nil
 }
 
 // checkActorOnNode refuses a mint from an atelet whose node does not host the

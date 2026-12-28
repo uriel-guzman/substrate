@@ -192,6 +192,11 @@ type Interface interface {
 	// Fetches an external volume by reference. Returns ErrNotFound if missing.
 	GetExternalVolume(ctx context.Context, volumeRef resources.ExternalVolumeRef) (*ateapi.ExternalVolume, error)
 
+	// Fetches the referenced external volumes in one batched round-trip.
+	// Duplicate references are deduplicated, missing references are omitted
+	// from the returned map, and an empty input returns an empty map.
+	GetExternalVolumes(ctx context.Context, volumeRefs []resources.ExternalVolumeRef) (map[resources.ExternalVolumeRef]*ateapi.ExternalVolume, error)
+
 	// Lists external volumes in one atespace, or in all atespaces when atespace
 	// is empty.
 	ListExternalVolumes(ctx context.Context, atespace string, opts ListOptions) (ListResponse[*ateapi.ExternalVolume], error)

@@ -46,6 +46,10 @@ func (s *ServiceImpl) GetExternalVolume(ctx context.Context, volumeRef resources
 	return s.store.GetExternalVolume(ctx, volumeRef)
 }
 
+func (s *ServiceImpl) GetExternalVolumes(ctx context.Context, volumeRefs []resources.ExternalVolumeRef) (map[resources.ExternalVolumeRef]*ateapi.ExternalVolume, error) {
+	return s.store.GetExternalVolumes(ctx, volumeRefs)
+}
+
 func (s *RPCService) ListExternalVolumes(ctx context.Context, req *ateapi.ListExternalVolumesRequest) (*ateapi.ListExternalVolumesResponse, error) {
 	if errs := apivalidation.ValidateListExternalVolumesRequest(ctx, s.gates, req); len(errs) > 0 {
 		return nil, resources.ToAPIError(errs)

@@ -4017,6 +4017,20 @@ message MintWorkerActorJwtRequest {
   // +k8s:eachVal=+k8s:minLength=1
   // +k8s:eachVal=+k8s:maxLength=512 # audiences are caller-defined URIs; bound only
   repeated string audiences = 3;
+
+  // Optional subset of the actor's bound external volume IDs
+  // (`ExternalVolume.status.csi.volume_id`) to include in the minted JWT's
+  // `worker-for-actor.ate.dev.volumeIds` claim. Every requested ID must match
+  // a provisioned ExternalVolume bound to the actor while it is `RESUMING`,
+  // `RUNNING`, or `SUSPENDING`. When empty, `volumeIds` is omitted.
+  //
+  // +k8s:optional
+  // +k8s:maxItems=32 # matches ActorStatus.external_volumes
+  // +k8s:listType=set
+  // +k8s:eachVal=+k8s:minLength=1
+  // +k8s:eachVal=+k8s:maxBytes=256 # matches CsiVolumeStatus.volume_id
+  // +k8s:eachVal=+k8s:format=ate-volume-storage-id
+  repeated string volume_ids = 4;
 }
 
 // Response message for MintWorkerActorJwt.
@@ -4028,8 +4042,9 @@ message MintWorkerActorJwtResponse {
   // * sub: `worker-for-actor/<atespace>/<name>`.
   // * `worker-for-actor.ate.dev`: A JSON object with the actor's `atespace`,
   //   `actorName`, and `actorUID`, and the `node` the token was minted for,
-  //   the one hosting the actor at that moment. A relying party refuses the
-  //   token once the actor has left that node.
+  //   the one hosting the actor at that moment. When `volume_ids` is set on
+  //   the request, it also carries sorted `volumeIds`. A relying party refuses
+  //   the token once the actor has left that node.
   //
   // A relying party that trusts actor JWTs must not accept this token as the
   // actor, and vice versa.

@@ -21,6 +21,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
+	"go.ate.dev/substrate/internal/resources"
 )
 
 // A listing fails as a whole on one undecodable row, so the error has to name
@@ -78,6 +79,13 @@ func TestList_NamesAnUndecodableRow(t *testing.T) {
 		{"tags, all atespaces", func() error { _, err := s.ListTags(ctx, "", opts); return err }, "tag team-a/v1"},
 		{"external volumes", func() error { _, err := s.ListExternalVolumes(ctx, "team-a", opts); return err }, "external volume team-a/ev1"},
 		{"external volumes, all atespaces", func() error { _, err := s.ListExternalVolumes(ctx, "", opts); return err }, "external volume team-a/ev1"},
+		{"external volumes batch", func() error {
+			_, err := s.GetExternalVolumes(ctx, []resources.ExternalVolumeRef{
+				{Atespace: "team-a", Name: "ev1"},
+				{Atespace: "team-b", Name: "ev2"},
+			})
+			return err
+		}, "external volume team-a/ev1"},
 		{"workers", func() error { _, err := s.ListWorkers(ctx, opts); return err }, "worker w1"},
 		{"worker assignments", func() error { _, err := s.ListWorkerAssignments(ctx, "w1", opts); return err }, "actor uid-1"},
 	}
