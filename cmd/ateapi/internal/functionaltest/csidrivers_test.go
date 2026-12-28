@@ -15,12 +15,18 @@
 package functionaltest
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/google/go-cmp/cmp"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -29,7 +35,9 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/functionaltest/harness"
+	"go.ate.dev/substrate/internal/actoridjwt"
 	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/proto/ateletpb"
 )
 
 func newCSIDriver(name, driverName string) *ateapi.CsiDriver {
@@ -694,5 +702,365 @@ func TestCSIDriver_ValidationError(t *testing.T) {
 				t.Errorf("error message = %q, want substring %q", msg, tc.wantContains)
 			}
 		})
+	}
+}
+
+type minimalCSIController struct {
+	csi.UnimplementedIdentityServer
+	csi.UnimplementedControllerServer
+	driver string
+}
+
+func (s *minimalCSIController) GetPluginInfo(context.Context, *csi.GetPluginInfoRequest) (*csi.GetPluginInfoResponse, error) {
+	return &csi.GetPluginInfoResponse{Name: s.driver, VendorVersion: "1"}, nil
+}
+
+func (s *minimalCSIController) ControllerGetCapabilities(context.Context, *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
+	return &csi.ControllerGetCapabilitiesResponse{
+		Capabilities: []*csi.ControllerServiceCapability{
+			{Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME}}},
+			{Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_PUBLISH_UNPUBLISH_VOLUME}}},
+		},
+	}, nil
+}
+
+func (s *minimalCSIController) CreateVolume(_ context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
+	return &csi.CreateVolumeResponse{Volume: &csi.Volume{
+		VolumeId:      s.driver + "-" + req.GetName(),
+		CapacityBytes: req.GetCapacityRange().GetRequiredBytes(),
+	}}, nil
+}
+
+func (s *minimalCSIController) DeleteVolume(context.Context, *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
+	return &csi.DeleteVolumeResponse{}, nil
+}
+
+func (s *minimalCSIController) ControllerPublishVolume(_ context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
+	return &csi.ControllerPublishVolumeResponse{PublishContext: map[string]string{"node": req.GetNodeId()}}, nil
+}
+
+func (s *minimalCSIController) ControllerUnpublishVolume(context.Context, *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
+	return &csi.ControllerUnpublishVolumeResponse{}, nil
+}
+
+func registerFakeCSIDriverAndClass(t *testing.T, h *harness.Harness, name, driverName string, actorToken *ateapi.CsiDriverActorTokenConfig) *ateapi.CsiDriver {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for fake CSI controller %s: %v", name, err)
+	}
+	srv := grpc.NewServer()
+	ctrl := &minimalCSIController{driver: driverName}
+	csi.RegisterIdentityServer(srv, ctrl)
+	csi.RegisterControllerServer(srv, ctrl)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	addr := lis.Addr().(*net.TCPAddr)
+	created, err := h.Control.CreateCsiDriver(t.Context(), &ateapi.CreateCsiDriverRequest{
+		CsiDriver: &ateapi.CsiDriver{
+			Metadata:   &ateapi.ResourceMetadata{Name: name},
+			DriverName: driverName,
+			ControllerEndpoint: &ateapi.CsiDriverEndpoint{
+				Host: addr.IP.String(),
+				Port: int32(addr.Port),
+			},
+			ActorToken: actorToken,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCsiDriver(%s): %v", name, err)
+	}
+	if _, err := h.Control.CreateExternalVolumeClass(t.Context(), &ateapi.CreateExternalVolumeClassRequest{
+		ExternalVolumeClass: &ateapi.ExternalVolumeClass{
+			Metadata: &ateapi.ResourceMetadata{Name: name},
+			Csi: &ateapi.CsiExternalVolumeClass{
+				CsiDriver: &ateapi.ObjectRef{Name: name},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateExternalVolumeClass(%s): %v", name, err)
+	}
+	return created
+}
+
+func withExternalVolumeClass(volName, mountPath, className string) harness.TemplateOption {
+	return func(tmpl *ateapi.ActorTemplate) {
+		tmpl.Volumes = append(tmpl.Volumes, &ateapi.Volume{
+			Name: volName,
+			External: &ateapi.ExternalVolumeSource{
+				Template: &ateapi.ExternalVolumeTemplate{
+					ExternalVolumeClass: &ateapi.ObjectRef{Name: className},
+					CapacityBytes:       1 << 30,
+				},
+			},
+		})
+		tmpl.Containers[0].VolumeMounts = append(tmpl.Containers[0].VolumeMounts, &ateapi.VolumeMount{
+			Name:      volName,
+			MountPath: mountPath,
+		})
+	}
+}
+
+// Starts an actor with volumes across multiple CsiDrivers (two enabled sharing
+// an audience, one explicitly disabled, and one with actor_token unset) and
+// verifies that atelet receives a single RestoreRequest carrying each driver's
+// configured actor_token_audience (empty when disabled or unset). Then verifies
+// that MintWorkerActorJwt embeds the expected subject, audiences, and sorted
+// volumeIds for requested bound volumes, omits volumeIds when volume_ids is
+// empty, and rejects unbound volume IDs with FAILED_PRECONDITION. Suspends the
+// actor with its local snapshot retained on the node and verifies that
+// MintWorkerActorJwt rejects non-empty volume_ids with NOT_FOUND while empty
+// volume_ids succeeds with omitted volumeIds. Updates one driver's audience and
+// disables the other via UpdateCsiDriver, resumes the actor, and verifies that
+// the next RestoreRequest carries the updated audiences.
+func TestCSIActorToken_MultiDriverPropagationAndMinting(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
+	atespace := h.CreateAtespace("team-csi")
+	pool := h.CreateWorkerPool("pool1", nil)
+	node := h.Node("a")
+	h.AddWorker(pool, node, harness.WithActorCapacity(2))
+
+	const sharedSTS = "api://AzureADTokenExchange"
+	drvA := registerFakeCSIDriverAndClass(t, h, "drv-a", "a.csi.example.com", &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: sharedSTS})
+	drvB := registerFakeCSIDriverAndClass(t, h, "drv-b", "b.csi.example.com", &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: sharedSTS})
+	registerFakeCSIDriverAndClass(t, h, "drv-disabled", "disabled.csi.example.com", &ateapi.CsiDriverActorTokenConfig{})
+
+	tmpl := h.NewTemplate(atespace, pool,
+		withExternalVolumeClass("va1", "/mnt/a1", "drv-a"),
+		withExternalVolumeClass("va2", "/mnt/a2", "drv-a"),
+		withExternalVolumeClass("vb1", "/mnt/b1", "drv-b"),
+		withExternalVolumeClass("vdis", "/mnt/dis", "drv-disabled"),
+		h.WithExternalVolume("vplain", "/mnt/plain"),
+	)
+
+	rec := node.Atelet.RecordCalls()
+	actor := h.RunningActor(atespace, tmpl)
+
+	// Verify atelet received the configured actor_token_audience on every volume.
+	assertCalls(t, rec, harness.AteletRestore)
+	restoreReq := onlyCall[*ateletpb.RestoreRequest](t, rec)
+	gotAudiences := map[string]string{}
+	gotVolIDs := map[string]string{}
+	for _, v := range restoreReq.GetSpec().GetVolumes() {
+		if ext := v.GetExternal(); ext != nil {
+			gotAudiences[v.GetName()] = ext.GetActorTokenAudience()
+			gotVolIDs[v.GetName()] = ext.GetStorageVolumeId()
+		}
+	}
+	wantAudiences := map[string]string{
+		"va1":    sharedSTS,
+		"va2":    sharedSTS,
+		"vb1":    sharedSTS,
+		"vdis":   "",
+		"vplain": "",
+	}
+	if diff := cmp.Diff(wantAudiences, gotAudiences); diff != "" {
+		t.Errorf("atelet RestoreRequest actor_token_audience mismatch (-want +got):\n%s", diff)
+	}
+
+	// Verify MintWorkerActorJwt embeds sorted verified volumeIds for requested
+	// subsets and omits volumeIds when volume_ids is empty.
+	uid := actor.GetMetadata().GetUid()
+	ws := node.WorkerService()
+	wantSubject := "worker-for-actor/" + atespace + "/" + actor.GetMetadata().GetName()
+
+	for _, tc := range []struct {
+		name      string
+		reqIDs    []string
+		wantIDs   []string
+		audiences []string
+	}{
+		{
+			name:      "driver a volumes reversed",
+			reqIDs:    []string{gotVolIDs["va2"], gotVolIDs["va1"]},
+			wantIDs:   []string{gotVolIDs["va1"], gotVolIDs["va2"]},
+			audiences: []string{sharedSTS},
+		},
+		{
+			name:      "driver b single volume",
+			reqIDs:    []string{gotVolIDs["vb1"]},
+			wantIDs:   []string{gotVolIDs["vb1"]},
+			audiences: []string{sharedSTS},
+		},
+		{
+			name:      "empty volume_ids omits claim",
+			audiences: []string{sharedSTS},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := ws.MintWorkerActorJwt(t.Context(), &ateapi.MintWorkerActorJwtRequest{
+				Actor:     harness.ActorRef(actor),
+				ActorUid:  uid,
+				Audiences: tc.audiences,
+				VolumeIds: tc.reqIDs,
+			})
+			if err != nil {
+				t.Fatalf("MintWorkerActorJwt: %v", err)
+			}
+			if resp.GetActorJwt() == "" || !resp.GetExpireTime().AsTime().After(time.Now()) {
+				t.Fatalf("MintWorkerActorJwt returned empty jwt or non-future expire_time: %v", resp)
+			}
+			var claims actoridjwt.WireClaims
+			decodeJWTSegment(t, strings.Split(resp.GetActorJwt(), ".")[1], &claims)
+			if claims.Subject != wantSubject {
+				t.Errorf("JWT sub = %q, want %q", claims.Subject, wantSubject)
+			}
+			var gotAud []string
+			if err := json.Unmarshal(claims.Audiences, &gotAud); err != nil {
+				t.Fatalf("decoding JWT aud %s: %v", claims.Audiences, err)
+			}
+			if diff := cmp.Diff(tc.audiences, gotAud); diff != "" {
+				t.Errorf("JWT aud mismatch (-want +got):\n%s", diff)
+			}
+			if claims.WorkerForActor == nil {
+				t.Fatalf("MintWorkerActorJwt missing worker-for-actor.ate.dev claims")
+			}
+			wantIDs := slices.Clone(tc.wantIDs)
+			slices.Sort(wantIDs)
+			wantSub := &actoridjwt.WireSubstrateClaims{
+				Atespace:  atespace,
+				ActorName: actor.GetMetadata().GetName(),
+				ActorUID:  uid,
+				Node:      node.Name,
+				VolumeIDs: wantIDs,
+			}
+			if diff := cmp.Diff(wantSub, claims.WorkerForActor); diff != "" {
+				t.Errorf("MintWorkerActorJwt claims mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	// Requesting an unbound volume ID fails with FAILED_PRECONDITION.
+	if _, err := ws.MintWorkerActorJwt(t.Context(), &ateapi.MintWorkerActorJwtRequest{
+		Actor:     harness.ActorRef(actor),
+		ActorUid:  uid,
+		Audiences: []string{sharedSTS},
+		VolumeIds: []string{gotVolIDs["va1"], "unbound-volume-id"},
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("MintWorkerActorJwt with unbound volume = %v, want FailedPrecondition", err)
+	}
+
+	// While suspended on the same node, non-empty volume_ids returns NotFound
+	// while empty volume_ids succeeds with omitted volumeIds.
+	suspended, err := h.Control.SuspendActor(t.Context(), &ateapi.SuspendActorRequest{
+		Actor:   harness.ActorRef(actor),
+		Options: &ateapi.SuspendOptions{Mode: ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS},
+	})
+	if err != nil {
+		t.Fatalf("SuspendActor: %v", err)
+	}
+	if got := suspended.GetActor().GetStatus().GetAssignedNode(); got != node.Name {
+		t.Fatalf("suspended actor assigned_node = %q, want %q", got, node.Name)
+	}
+	if _, err := ws.MintWorkerActorJwt(t.Context(), &ateapi.MintWorkerActorJwtRequest{
+		Actor:     harness.ActorRef(actor),
+		ActorUid:  uid,
+		Audiences: []string{sharedSTS},
+		VolumeIds: []string{gotVolIDs["va1"]},
+	}); status.Code(err) != codes.NotFound {
+		t.Errorf("MintWorkerActorJwt while suspended with volume_ids = %v, want NotFound", err)
+	}
+	emptyResp, err := ws.MintWorkerActorJwt(t.Context(), &ateapi.MintWorkerActorJwtRequest{
+		Actor:     harness.ActorRef(actor),
+		ActorUid:  uid,
+		Audiences: []string{sharedSTS},
+	})
+	if err != nil {
+		t.Fatalf("MintWorkerActorJwt while suspended with empty volume_ids: %v", err)
+	}
+	var emptyClaims actoridjwt.WireClaims
+	decodeJWTSegment(t, strings.Split(emptyResp.GetActorJwt(), ".")[1], &emptyClaims)
+	if emptyClaims.WorkerForActor == nil || len(emptyClaims.WorkerForActor.VolumeIDs) != 0 {
+		t.Errorf("suspended empty volume_ids claims = %+v, want omitted volumeIds", emptyClaims.WorkerForActor)
+	}
+
+	// Updating CsiDriver.actor_token takes effect on the next ResumeActor.
+	const updatedAud = "https://updated.example.com"
+	updA := proto.CloneOf(drvA)
+	updA.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: updatedAud}
+	if _, err := h.Control.UpdateCsiDriver(t.Context(), &ateapi.UpdateCsiDriverRequest{CsiDriver: updA}); err != nil {
+		t.Fatalf("UpdateCsiDriver(drv-a): %v", err)
+	}
+	updB := proto.CloneOf(drvB)
+	updB.ActorToken = nil
+	if _, err := h.Control.UpdateCsiDriver(t.Context(), &ateapi.UpdateCsiDriverRequest{CsiDriver: updB}); err != nil {
+		t.Fatalf("UpdateCsiDriver(drv-b): %v", err)
+	}
+
+	rec = node.Atelet.RecordCalls()
+	if _, err := h.ResumeActorWithRetries(t.Context(), &ateapi.ResumeActorRequest{Actor: harness.ActorRef(actor)}); err != nil {
+		t.Fatalf("ResumeActor after CsiDriver update: %v", err)
+	}
+	assertCalls(t, rec, harness.AteletRestore)
+	resumedReq := onlyCall[*ateletpb.RestoreRequest](t, rec)
+	gotAfterUpdate := map[string]string{}
+	for _, v := range resumedReq.GetSpec().GetVolumes() {
+		if ext := v.GetExternal(); ext != nil {
+			gotAfterUpdate[v.GetName()] = ext.GetActorTokenAudience()
+		}
+	}
+	wantAfterUpdate := map[string]string{
+		"va1":    updatedAud,
+		"va2":    updatedAud,
+		"vb1":    "",
+		"vdis":   "",
+		"vplain": "",
+	}
+	if diff := cmp.Diff(wantAfterUpdate, gotAfterUpdate); diff != "" {
+		t.Errorf("atelet RestoreRequest actor_token_audience after update mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// Starts an actor from a template with golden snapshots disabled and volumes on
+// one enabled CsiDriver and one disabled CsiDriver, then verifies that atelet
+// receives a single RunRequest carrying the enabled driver's audience and an
+// empty audience for the disabled driver.
+func TestCSIActorToken_RunRequestPropagation(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
+	atespace := h.CreateAtespace("team-csi-run")
+	pool := h.CreateWorkerPool("pool1", nil)
+	node := h.Node("a")
+	h.AddWorker(pool, node)
+
+	const aud = "api://AzureADTokenExchange"
+	registerFakeCSIDriverAndClass(t, h, "drv-a", "a.csi.example.com", &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: aud})
+	registerFakeCSIDriverAndClass(t, h, "drv-disabled", "disabled.csi.example.com", &ateapi.CsiDriverActorTokenConfig{})
+
+	tmpl := templateSpec(atespace, "tmpl-run")
+	tmpl.WorkerSelector = &ateapi.Selector{MatchLabels: pool.Labels}
+	tmpl.SnapshotConfig = &ateapi.SnapshotConfig{
+		GoldenSnapshotConfig: &ateapi.GoldenSnapshotConfig{Mode: ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED},
+	}
+	withExternalVolumeClass("va1", "/mnt/a1", "drv-a")(tmpl)
+	withExternalVolumeClass("vdis", "/mnt/dis", "drv-disabled")(tmpl)
+	if _, err := h.Control.CreateActorTemplate(t.Context(), &ateapi.CreateActorTemplateRequest{ActorTemplate: tmpl}); err != nil {
+		t.Fatalf("CreateActorTemplate: %v", err)
+	}
+	actor, err := h.Control.CreateActor(t.Context(), &ateapi.CreateActorRequest{Actor: &ateapi.Actor{
+		Metadata:      &ateapi.ResourceMetadata{Atespace: atespace, Name: "actor-run"},
+		ActorTemplate: &ateapi.ObjectRef{Atespace: atespace, Name: "tmpl-run"},
+	}})
+	if err != nil {
+		t.Fatalf("CreateActor: %v", err)
+	}
+
+	rec := node.Atelet.RecordCalls()
+	if _, err := h.ResumeActorWithRetries(t.Context(), &ateapi.ResumeActorRequest{Actor: harness.ActorRef(actor)}); err != nil {
+		t.Fatalf("ResumeActor: %v", err)
+	}
+	assertCalls(t, rec, harness.AteletRun)
+	runReq := onlyCall[*ateletpb.RunRequest](t, rec)
+	got := map[string]string{}
+	for _, v := range runReq.GetSpec().GetVolumes() {
+		if ext := v.GetExternal(); ext != nil {
+			got[v.GetName()] = ext.GetActorTokenAudience()
+		}
+	}
+	want := map[string]string{"va1": aud, "vdis": ""}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("atelet RunRequest actor_token_audience mismatch (-want +got):\n%s", diff)
 	}
 }

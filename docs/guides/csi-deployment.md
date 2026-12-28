@@ -391,3 +391,74 @@ spec:
           path: /var/lib/ate
           type: DirectoryOrCreate
 ```
+
+---
+
+## 4. Per-Actor Worker JWT Authentication (`actorToken`)
+
+Storage systems that enforce per-actor authorization or exchange OIDC JWTs for short-lived cloud credentials (for example, FUSE or object-storage CSI drivers) can opt into per-actor worker JWTs on their `CsiDriver` resource.
+
+When `actorToken.enabled` is true on a `CsiDriver`, `ate-api-server` passes `actorToken.audience` to `atelet` on `Run` and `Restore`. `atelet` mints a short-lived `worker-for-actor.ate.dev` JWT from `ate-api-server` carrying that driver's mounted volume IDs, passes it to the CSI Node plugin in `NodePublishVolumeRequest.secrets["ate.dev/actor_jwt"]`, and refreshes it before expiry while the actor runs.
+
+### Enabling `actorToken` on `CsiDriver`
+
+Set `actorToken.enabled: true` and `actorToken.audience` to enable both per-actor JWT delivery on mount and automatic pre-expiry refresh:
+
+```yaml
+metadata:
+  name: csi-azure-blob
+driverName: blob.csi.azure.com
+controllerEndpoint:
+  host: csi-blob-controller.kube-system.svc.cluster.local
+  port: 50051
+actorToken:
+  enabled: true
+  audience: api://AzureADTokenExchange
+```
+
+`actorToken.audience` is typically the cluster's single cloud federation target (for example, a GCP Workload Identity Federation provider resource URI, `sts.amazonaws.com`, or `api://AzureADTokenExchange`). Multiple `CsiDriver` resources may share the same audience; `atelet` still caches tokens separately per driver and requests only that driver's mounted volume IDs.
+
+> [!IMPORTANT]
+> **Validation and mutability:**
+> - `actorToken.audience` is required when `actorToken.enabled` is true and forbidden when `actorToken.enabled` is false.
+> - `actorToken.audience` is limited to 512 characters and must not contain control characters or leading or trailing whitespace.
+> - `actorToken` is mutable via `kubectl ate --preview update csi-driver`. Updates take effect on each actor's next start or resume; already-running actors keep the audience passed on their last `Run` or `Restore` until suspended and resumed.
+> - Omitting `actorToken` or setting `actorToken: { enabled: false }` leaves per-actor JWTs disabled.
+
+### CSI Node Plugin Contract (`secrets["ate.dev/actor_jwt"]`)
+
+1. **`NodePublishVolume` only:** `atelet` attaches `secrets["ate.dev/actor_jwt"]` only to `NodePublishVolumeRequest`. `NodeStageVolumeRequest` never receives `ate.dev/actor_jwt`.
+2. **Warm cache across volumes:** `atelet` caches minted JWTs keyed by `(actorUID, driverName)` (separate from snapshot JWTs) and records the `audience` and sorted `volume_ids` each token was minted with. A lookup misses and replaces the entry when `audience` or `volume_ids` changes, or when 25% or less of the token's lifetime remains (15 minutes on a 1-hour token). Multiple volumes mounted by the same actor on the same driver share one mint call.
+3. **Automatic pre-expiry refresh (republish):** While the actor runs, `atelet` schedules a background refresh at 25% remaining TTL minus up to 5% lifetime jitter (70% to 75% of the 1-hour lifetime, 42 to 45 minutes after minting). Each refresh bypasses the cache read, updates the cache with the fresh JWT, and calls `NodePublishVolume` directly for each mounted volume of that driver without re-running `NodeStageVolume`. If the driver advertises `STAGE_UNSTAGE_VOLUME`, `atelet` populates `staging_target_path` on the republish call. Drivers opting into `actorToken` must handle idempotent `NodePublishVolume` calls on an already-published `target_path` without disrupting open file handles. `atelet` retries all `NodePublishVolume` errors with exponential backoff from 5 seconds up to 1 minute while the actor runs. For `MintWorkerActorJwt`, permanent rejections (`NotFound`, `Aborted`, or `FailedPrecondition`, normalized to `FailedPrecondition`) stop refresh; all other mint error codes (mapped to `Unavailable`, `DeadlineExceeded`, or `Internal`) retry with the same backoff.
+4. **Per-mount isolation on shared volumes:** Multiple actors on the same node can mount the same `volume_id` at different `target_path`s with distinct per-actor JWTs. Key per-mount credentials and handles by `target_path` (or `actorUID`), never solely by `volume_id`.
+5. **Race-safe teardown:** Before calling `NodeUnpublishVolume` during actor checkpoint/suspend or termination, `atelet` cancels pending refreshes for the actor and waits for any in-flight `NodePublishVolume` republish call to finish (bounded by a 30-second attempt timeout).
+6. **Error messages:** When a `NodePublishVolume` that carried `ate.dev/actor_jwt` fails, `atelet` reports the driver's gRPC status code and drops its message, because a message can quote the request. The driver's own logs hold the details.
+
+> [!WARNING]
+> **Refresh stops when `atelet` restarts.** `atelet` keeps active refresh registrations in memory only ([#1372](https://github.com/agent-substrate/substrate/issues/1372)). After `atelet` restarts, already-running actors on its node get no further refresh, and the driver's last JWT expires within an hour. Suspend and resume an actor to restart refresh.
+
+### Verifying the JWT and Federation Guardrails
+
+`ate-api-server` signs CSI actor JWTs with the cluster's actor-ID OIDC issuer (configured via `ACTOR_JWT_ISSUER` / `actorJWT.issuer`). When `MintWorkerActorJwt` receives non-empty `volume_ids`, it allows the call only while the actor is `RESUMING`, `RUNNING`, or `SUSPENDING` (returning `NotFound` for inactive states such as `SUSPENDED`), checks that every requested ID matches a provisioned `ExternalVolume` bound to the actor (returning `FailedPrecondition` otherwise), and embeds the sorted IDs as `volumeIds`.
+
+| Claim | Example / Format | Notes |
+| :--- | :--- | :--- |
+| `iss` | `https://idp.example.com` | Substrate's actor-ID JWT issuer (`ACTOR_JWT_ISSUER` / `actorJWT.issuer`). |
+| `sub` | `worker-for-actor/<atespace>/<actorName>` | Distinguishes node-held worker-for-actor tokens from an actor's own `actor/<atespace>/<actorName>` tokens. |
+| `aud` | `["api://AzureADTokenExchange"]` | Matches the requested audience (`actorToken.audience` when minted by `atelet`). |
+| `exp` / `nbf` / `iat` / `jti` | 1-hour lifetime (`nbf = iat - 5m`) | Standard RFC 7519 validity and unique token ID claims. |
+| `worker-for-actor.ate.dev.atespace` | `"team-a"` | Actor's atespace. |
+| `worker-for-actor.ate.dev.actorName` | `"agent-1"` | Actor's name. |
+| `worker-for-actor.ate.dev.actorUID` | `"01234567-..."` | Actor's immutable UID. |
+| `worker-for-actor.ate.dev.node` | `"worker-node-1"` | Node hosting the actor when the token was minted. |
+| `worker-for-actor.ate.dev.volumeIds` | `["vol-1", "vol-2"]` | Sorted list of raw CSI `storage_volume_id` handles bound to this actor (no `<atespace>/` or driver prefix). Omitted when `volume_ids` is empty. |
+
+When validating `secrets["ate.dev/actor_jwt"]` or configuring cloud Workload Identity Federation (WIF):
+
+1. Verify the JWS signature against the issuer's JWKS and validate `iss`, `aud`, `exp`, and `nbf`.
+2. Require the `"worker-for-actor.ate.dev"` claim object and `worker-for-actor/` subject prefix so guest `actor/` tokens are rejected. Use a separate WIF pool if you also federate Egress Gateway tokens.
+3. Verify `worker-for-actor.ate.dev.node` is the Kubernetes node name where the driver runs, and verify `NodePublishVolumeRequest.volume_id` is present in `worker-for-actor.ate.dev.volumeIds`.
+4. Note raw volume ID scoping: `volumeIds` carries raw CSI volume handles without an atespace or driver prefix. Isolation currently relies on same-atespace volume binding (and `ReferencePolicy` once shared `ExternalVolume` references are enabled), and two drivers sharing one WIF pool should use disjoint volume ID namespaces.
+5. Note token size limits: `MintWorkerActorJwt` accepts up to 32 `volume_ids` of up to 256 bytes each, while `pkg/oidcjwt.MaxJWTSize` caps accepted serialized JWTs at 8 KiB and external providers such as GCP WIF enforce their own mapped-attribute size limit (8 KiB).
+
+A Go driver can verify the token with [`pkg/oidcjwt`](../../pkg/oidcjwt), whose `ActorClaims` exposes `VolumeIDs`.

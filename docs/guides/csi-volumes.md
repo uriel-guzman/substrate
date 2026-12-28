@@ -64,6 +64,7 @@ tls:
 | `controllerEndpoint.host` | `string` | **Required.** DNS name or IP address (IPv4 or IPv6 without a zone ID) of the CSI Controller service. |
 | `controllerEndpoint.port` | `int32` | **Required.** TCP port (`1`-`65535`) of the CSI Controller service. |
 | `tls` | `CsiDriverTlsConfig` | **Optional.** Enables pod-identity mTLS for connections to `controllerEndpoint`. Omit to connect in plaintext. |
+| `actorToken` | `CsiDriverActorTokenConfig` | **Optional, mutable.** Enables per-actor worker JWT delivery (`secrets["ate.dev/actor_jwt"]` on `NodePublishVolume`) and automatic pre-expiry refresh when `enabled` is true with a non-empty `audience`. Updates take effect on each actor's next start or resume. See [Per-Actor Worker JWT Authentication](csi-deployment.md#4-per-actor-worker-jwt-authentication-actortoken). |
 
 #### TLS / mTLS Configuration (`tls`)
 
