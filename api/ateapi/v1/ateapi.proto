@@ -2226,6 +2226,35 @@ message CsiDriver {
   //
   // +k8s:optional
   CsiDriverTlsConfig tls = 4;
+
+  // actor_token configures per-actor worker JWT injection on CSI
+  // `NodePublishVolume` calls. When unset or `actor_token.enabled` is false,
+  // no actor JWT is minted or passed to this driver.
+  //
+  // +k8s:optional
+  CsiDriverActorTokenConfig actor_token = 5;
+}
+
+// CsiDriverActorTokenConfig configures worker-for-actor JWT delivery for a CSI
+// driver.
+//
+// +k8s:customValidation # audience required and validated when enabled, forbidden when disabled
+message CsiDriverActorTokenConfig {
+  // Enables per-actor worker JWT injection and pre-expiry refresh on
+  // `NodePublishVolume` calls for this driver.
+  //
+  // +k8s:optional
+  bool enabled = 1;
+
+  // OIDC audience (`aud`) for the minted JWT, such as a cloud workload
+  // identity provider URI or fixed STS audience. Required when `enabled` is
+  // true and must be empty when `enabled` is false. Must be valid UTF-8 and
+  // must not contain control characters, whitespace, or invisible Unicode
+  // format characters.
+  //
+  // +k8s:optional
+  // +k8s:maxLength=512 # matches MintWorkerActorJwtRequest.audiences
+  string audience = 2;
 }
 
 // CsiDriverEndpoint identifies the network address of a CSI Controller service.
@@ -2464,7 +2493,7 @@ message UpdateCsiDriverRequest {
   // csi_driver.metadata.uid and csi_driver.metadata.version are
   // required preconditions.
   //
-  // controller_endpoint and tls are replaced with what the request carries,
+  // controller_endpoint, tls, and actor_token are replaced with what the request carries,
   // and any omitted optional field is cleared. driver_name is immutable.
   //
   // +k8s:required

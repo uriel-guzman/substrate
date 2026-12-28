@@ -39,40 +39,62 @@ func TestPrintCSIDrivers(t *testing.T) {
 		Metadata:           &ateapi.ResourceMetadata{Name: "csi-pd", CreateTime: timestamppb.New(now.Add(-5 * time.Hour))},
 		DriverName:         "pd.csi.storage.gke.io",
 		ControllerEndpoint: &ateapi.CsiDriverEndpoint{Host: "::1", Port: 9000},
+		ActorToken:         &ateapi.CsiDriverActorTokenConfig{},
+	}
+	csiFUSE := &ateapi.CsiDriver{
+		Metadata:           &ateapi.ResourceMetadata{Name: "csi-fuse", CreateTime: timestamppb.New(now.Add(-2 * time.Hour))},
+		DriverName:         "fuse.csi.example.com",
+		ControllerEndpoint: &ateapi.CsiDriverEndpoint{Host: "10.0.0.5", Port: 50053},
+		ActorToken:         &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "api://AzureADTokenExchange"},
+	}
+
+	const longAudience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/substrate-pool/providers/substrate-idp"
+	csiWIF := &ateapi.CsiDriver{
+		Metadata:           &ateapi.ResourceMetadata{Name: "csi-wif", CreateTime: timestamppb.New(now.Add(-3 * time.Hour))},
+		DriverName:         "wif.csi.example.com",
+		ControllerEndpoint: &ateapi.CsiDriverEndpoint{Host: "10.0.0.6", Port: 50054},
+		ActorToken:         &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: longAudience},
 	}
 
 	var buf bytes.Buffer
-	if err := PrintCSIDriversTo(&buf, []*ateapi.CsiDriver{csiPD, csiNFS}, "table"); err != nil {
+	if err := PrintCSIDriversTo(&buf, []*ateapi.CsiDriver{csiPD, csiWIF, csiNFS, csiFUSE}, "table"); err != nil {
 		t.Fatalf("PrintCSIDriversTo(table) error = %v", err)
 	}
-	wantTable := "NAME      DRIVER                  CONTROLLER-ENDPOINT             TLS                   AGE\n" +
-		"csi-nfs   nfs.csi.k8s.io          csi-nfs.kube-system.svc:50052   mtls (pod-identity)   10m\n" +
-		"csi-pd    pd.csi.storage.gke.io   [::1]:9000                      disabled              5h\n"
+	wantTable := "NAME       DRIVER                  CONTROLLER-ENDPOINT             TLS                   ACTOR-TOKEN                                AGE\n" +
+		"csi-fuse   fuse.csi.example.com    10.0.0.5:50053                  disabled              api://AzureADTokenExchange                 120m\n" +
+		"csi-nfs    nfs.csi.k8s.io          csi-nfs.kube-system.svc:50052   mtls (pod-identity)   disabled                                   10m\n" +
+		"csi-pd     pd.csi.storage.gke.io   [::1]:9000                      disabled              disabled                                   5h\n" +
+		"csi-wif    wif.csi.example.com     10.0.0.6:50054                  disabled              //iam.googleapis.com/projects/1234567...   3h\n"
 	if diff := cmp.Diff(wantTable, buf.String()); diff != "" {
 		t.Errorf("table mismatch (-want +got):\n%s", diff)
 	}
 
 	for _, tc := range []struct {
 		name, format string
+		driver       *ateapi.CsiDriver
 		single       bool
 		wantSub      []string
 		wantErr      bool
 	}{
-		{name: "list json", format: "json", wantSub: []string{`"csiDrivers"`, `"driverName": "nfs.csi.k8s.io"`}},
-		{name: "list yaml", format: "yaml", wantSub: []string{"csiDrivers:", "driverName: nfs.csi.k8s.io"}},
-		{name: "single json bare object", single: true, format: "json", wantSub: []string{`"driverName": "nfs.csi.k8s.io"`, `"uid": "u-1"`}},
-		{name: "single yaml bare object", single: true, format: "yaml", wantSub: []string{"driverName: nfs.csi.k8s.io", "uid: u-1", `version: "1"`}},
-		{name: "single table", single: true, format: "table", wantSub: []string{"NAME", "csi-nfs   nfs.csi.k8s.io   csi-nfs.kube-system.svc:50052   mtls (pod-identity)   10m"}},
-		{name: "unsupported list format", format: "xml", wantErr: true},
-		{name: "unsupported single format", single: true, format: "xml", wantErr: true},
+		{name: "list json", driver: csiNFS, format: "json", wantSub: []string{`"csiDrivers"`, `"driverName": "nfs.csi.k8s.io"`}},
+		{name: "list yaml", driver: csiNFS, format: "yaml", wantSub: []string{"csiDrivers:", "driverName: nfs.csi.k8s.io"}},
+		{name: "single json bare object", driver: csiNFS, single: true, format: "json", wantSub: []string{`"driverName": "nfs.csi.k8s.io"`, `"uid": "u-1"`}},
+		{name: "single yaml bare object", driver: csiNFS, single: true, format: "yaml", wantSub: []string{"driverName: nfs.csi.k8s.io", "uid: u-1", `version: "1"`}},
+		{name: "list json with actor_token", driver: csiWIF, format: "json", wantSub: []string{`"actorToken"`, `"enabled": true`, `"audience": "` + longAudience + `"`}},
+		{name: "list yaml with actor_token", driver: csiWIF, format: "yaml", wantSub: []string{"actorToken:", "enabled: true", "audience: " + longAudience}},
+		{name: "single json with actor_token", driver: csiWIF, single: true, format: "json", wantSub: []string{`"actorToken"`, `"enabled": true`, `"audience": "` + longAudience + `"`}},
+		{name: "single yaml with actor_token", driver: csiWIF, single: true, format: "yaml", wantSub: []string{"actorToken:", "enabled: true", "audience: " + longAudience}},
+		{name: "single table", driver: csiNFS, single: true, format: "table", wantSub: []string{"NAME", "ACTOR-TOKEN", "csi-nfs   nfs.csi.k8s.io   csi-nfs.kube-system.svc:50052   mtls (pod-identity)   disabled      10m"}},
+		{name: "unsupported list format", driver: csiNFS, format: "xml", wantErr: true},
+		{name: "unsupported single format", driver: csiNFS, single: true, format: "xml", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			var err error
 			if tc.single {
-				err = PrintCSIDriverTo(&out, csiNFS, tc.format)
+				err = PrintCSIDriverTo(&out, tc.driver, tc.format)
 			} else {
-				err = PrintCSIDriversTo(&out, []*ateapi.CsiDriver{csiNFS}, tc.format)
+				err = PrintCSIDriversTo(&out, []*ateapi.CsiDriver{tc.driver}, tc.format)
 			}
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)

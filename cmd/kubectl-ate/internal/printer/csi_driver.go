@@ -24,6 +24,7 @@ import (
 	"text/tabwriter"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/internal/resources"
 )
 
 func formatCSIDriverEndpoint(ep *ateapi.CsiDriverEndpoint) string {
@@ -40,6 +41,17 @@ func formatCSIDriverTLS(tls *ateapi.CsiDriverTlsConfig) string {
 	return "mtls (pod-identity)"
 }
 
+// maxActorTokenWidth caps the ACTOR-TOKEN table column, in runes. -o yaml and
+// -o json print the full audience.
+const maxActorTokenWidth = 40
+
+func formatCSIDriverActorToken(d *ateapi.CsiDriver) string {
+	if aud := resources.CSIDriverActorTokenAudience(d); aud != "" {
+		return truncateColumn(aud, maxActorTokenWidth)
+	}
+	return "disabled"
+}
+
 // PrintCSIDriversTo prints a slice of CSI drivers to the provided writer.
 func PrintCSIDriversTo(out io.Writer, drivers []*ateapi.CsiDriver, format string) error {
 	slices.SortFunc(drivers, func(a, b *ateapi.CsiDriver) int {
@@ -50,15 +62,16 @@ func PrintCSIDriversTo(out io.Writer, drivers []*ateapi.CsiDriver, format string
 		return printProto(out, &ateapi.ListCsiDriversResponse{CsiDrivers: drivers}, format)
 	case "table":
 		w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
-		fmt.Fprintln(w, "NAME\tDRIVER\tCONTROLLER-ENDPOINT\tTLS\tAGE")
+		fmt.Fprintln(w, "NAME\tDRIVER\tCONTROLLER-ENDPOINT\tTLS\tACTOR-TOKEN\tAGE")
 		for _, d := range drivers {
 			fmt.Fprintf(
 				w,
-				"%s\t%s\t%s\t%s\t%s\n",
+				"%s\t%s\t%s\t%s\t%s\t%s\n",
 				d.GetMetadata().GetName(),
 				d.GetDriverName(),
 				formatCSIDriverEndpoint(d.GetControllerEndpoint()),
 				formatCSIDriverTLS(d.GetTls()),
+				formatCSIDriverActorToken(d),
 				formatAge(d.GetMetadata().GetCreateTime()),
 			)
 		}

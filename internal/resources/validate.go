@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/distribution/reference"
 	"go.ate.dev/substrate/internal/apierror"
@@ -658,6 +659,26 @@ func ValidateMountOptions(fldPath *field.Path, options []string) field.ErrorList
 		errs = append(errs, field.TooLong(fldPath, nil, csiMountOptionsMaxBytes))
 	}
 	return errs
+}
+
+// ValidateCSIActorTokenAudience rejects invalid UTF-8, control characters,
+// whitespace, and invisible Unicode format characters in a CSI driver's
+// actor-token audience.
+func ValidateCSIActorTokenAudience(fldPath *field.Path, audience string) field.ErrorList {
+	if !utf8.ValidString(audience) {
+		return field.ErrorList{field.Invalid(fldPath, audience, "must be valid UTF-8")}
+	}
+	for _, r := range audience {
+		switch {
+		case unicode.IsControl(r):
+			return field.ErrorList{field.Invalid(fldPath, audience, "must not contain control characters")}
+		case unicode.IsSpace(r):
+			return field.ErrorList{field.Invalid(fldPath, audience, "must not contain whitespace")}
+		case unicode.Is(unicode.Cf, r):
+			return field.ErrorList{field.Invalid(fldPath, audience, "must not contain invisible format characters")}
+		}
+	}
+	return nil
 }
 
 // ValidateCSIMap bounds a map a CSI driver produced (a volume or publish
