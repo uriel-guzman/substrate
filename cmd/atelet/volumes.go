@@ -42,12 +42,15 @@ import (
 //
 // For volumes whose CSI driver opts into per-actor worker JWTs (signaled by a
 // non-empty actor_token_audience), mountExternalVolumes mints a driver-scoped
-// JWT and attaches it to MountVolumeRequest.
-func (s *Atelet) mountExternalVolumes(ctx context.Context, actor actorRef, volumes []*ateletpb.Volume, groups map[string]uint32) error {
+// JWT, attaches it to MountVolumeRequest, and registers the mounted volumes
+// with csiTokenRefresher once all mounts succeed.
+func (s *Atelet) mountExternalVolumes(ctx context.Context, actor actorRef, volumes []*ateletpb.Volume, groups map[string]uint32) (*registeredCSIActor, error) {
 	driverVolumeIDs, err := csiDriverVolumeIDs(volumes)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var mountedDrivers []csiMountedDriver
+	driverIndex := make(map[string]int)
 	for _, vol := range volumes {
 		// Given that external volumes has been in the codebase for a while and
 		// its preview-ness is solely around the API, and that the impact of
@@ -67,7 +70,7 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actor actorRef, volum
 		slog.InfoContext(ctx, "Mounting volume", slog.String("volume_id", ext.GetStorageVolumeId()), slog.String("host_path", hostPath), slog.String("driver_name", ext.GetDriverName()))
 		plugin, err := s.getPlugin(ctx, ext.GetDriverName())
 		if err != nil {
-			return fmt.Errorf("failed to get volume plugin for %q: %w", ext.GetDriverName(), err)
+			return nil, fmt.Errorf("failed to get volume plugin for %q: %w", ext.GetDriverName(), err)
 		}
 		req := volume.MountVolumeRequest{
 			VolumeID:       ext.GetStorageVolumeId(),
@@ -81,19 +84,44 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actor actorRef, volum
 			req.VolumeMountGroup = strconv.FormatUint(uint64(gid), 10)
 			setGroup = false
 		}
-		if audience := ext.GetActorTokenAudience(); audience != "" {
+		var actorToken cachedWorkerActorJWT
+		audience := ext.GetActorTokenAudience()
+		if audience != "" {
 			driverName := ext.GetDriverName()
-			actorToken, err := s.workerCSIActorJWT(ctx, actor, driverName, audience, driverVolumeIDs[driverName])
+			actorToken, err = s.workerCSIActorJWT(ctx, actor, driverName, audience, driverVolumeIDs[driverName])
 			if err != nil {
-				return csiMintError(ext.GetStorageVolumeId(), driverName, err)
+				return nil, csiMintError(ext.GetStorageVolumeId(), driverName, err)
 			}
 			req.ActorJWT = actorToken.jwt
 		}
 		if err := plugin.MountVolume(ctx, req); err != nil {
 			if req.ActorJWT != "" {
-				return csiTokenPublishError("mount", ext.GetStorageVolumeId(), ext.GetDriverName(), err)
+				return nil, csiTokenPublishError("mount", ext.GetStorageVolumeId(), ext.GetDriverName(), err)
 			}
-			return fmt.Errorf("failed to mount volume %q to %q: %w", ext.GetStorageVolumeId(), hostPath, err)
+			return nil, fmt.Errorf("failed to mount volume %q to %q: %w", ext.GetStorageVolumeId(), hostPath, err)
+		}
+		if audience != "" {
+			// Retain the base mount parameters without the initial JWT so
+			// periodic refreshes re-publish with a freshly minted token.
+			baseReq := req
+			baseReq.ActorJWT = ""
+			driverName := ext.GetDriverName()
+			if idx, ok := driverIndex[driverName]; ok {
+				mountedDrivers[idx].volumes = append(mountedDrivers[idx].volumes, baseReq)
+				if actorToken.expiry.Before(mountedDrivers[idx].expiry) {
+					mountedDrivers[idx].issuedAt = actorToken.issuedAt
+					mountedDrivers[idx].expiry = actorToken.expiry
+				}
+			} else {
+				driverIndex[driverName] = len(mountedDrivers)
+				mountedDrivers = append(mountedDrivers, csiMountedDriver{
+					driverName: driverName,
+					audience:   audience,
+					volumes:    []volume.MountVolumeRequest{baseReq},
+					issuedAt:   actorToken.issuedAt,
+					expiry:     actorToken.expiry,
+				})
+			}
 		}
 		if setGroup {
 			// A failure doesn't fail the mount. Filesystems like root_squash NFS
@@ -104,7 +132,7 @@ func (s *Atelet) mountExternalVolumes(ctx context.Context, actor actorRef, volum
 			}
 		}
 	}
-	return nil
+	return s.csiTokenRefresher.Register(actor.uid, actor, mountedDrivers), nil
 }
 
 // csiDriverVolumeIDs collects the sorted, deduplicated storage volume IDs for
