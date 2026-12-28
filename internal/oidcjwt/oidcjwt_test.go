@@ -709,9 +709,10 @@ func TestVerifySubstrateClaims(t *testing.T) {
 			func(c *Claims) bool {
 				return c.Kind == actoridjwt.KindActor && c.Substrate != nil && c.Substrate.ActorUID == "u"
 			}},
-		{"worker-for-actor", withClaim("worker-for-actor.ate.dev", map[string]string{"atespace": "a"}), "",
+		{"actor with volumeIds", withClaim("actor.ate.dev", map[string]any{"atespace": "a", "actorName": "b", "actorUID": "u", "volumeIds": []string{"vol-1"}}), "volumeIds", nil},
+		{"worker-for-actor", withClaim("worker-for-actor.ate.dev", map[string]any{"atespace": "a", "volumeIds": []string{"vol-1"}}), "",
 			func(c *Claims) bool {
-				return c.Kind == actoridjwt.KindWorkerForActor && c.Substrate != nil && c.Substrate.Atespace == "a"
+				return c.Kind == actoridjwt.KindWorkerForActor && c.Substrate != nil && c.Substrate.Atespace == "a" && len(c.Substrate.VolumeIDs) == 1 && c.Substrate.VolumeIDs[0] == "vol-1"
 			}},
 		{"not an object", withClaim("actor.ate.dev", "junk"), "actor.ate.dev", nil},
 		{"null", withClaim("actor.ate.dev", nil), "", func(c *Claims) bool { return c.Kind == actoridjwt.KindUnspecified && c.Substrate == nil }},
