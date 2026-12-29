@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -93,6 +94,10 @@ type SubstrateClaims struct {
 	// with where the actor is when the token is used. Empty on an actor's
 	// own token, which is not tied to a node.
 	Node string
+	// VolumeIDs lists the verified raw storage volume IDs carried by a
+	// worker-for-actor token. Empty on an actor's own token and on tokens
+	// minted without volume scope.
+	VolumeIDs []string
 }
 
 type WireClaims struct {
@@ -130,10 +135,11 @@ func (w *WireClaims) Substrate() (kind Kind, claims *WireSubstrateClaims, ok boo
 }
 
 type WireSubstrateClaims struct {
-	Atespace  string `json:"atespace,omitempty"`
-	ActorName string `json:"actorName,omitempty"`
-	ActorUID  string `json:"actorUID,omitempty"`
-	Node      string `json:"node,omitempty"`
+	Atespace  string   `json:"atespace,omitempty"`
+	ActorName string   `json:"actorName,omitempty"`
+	ActorUID  string   `json:"actorUID,omitempty"`
+	Node      string   `json:"node,omitempty"`
+	VolumeIDs []string `json:"volumeIds,omitempty"`
 }
 
 func ClaimsToWire(claims *Claims) (*WireClaims, error) {
@@ -161,11 +167,15 @@ func ClaimsToWire(claims *Claims) (*WireClaims, error) {
 		ActorName: claims.Substrate.ActorName,
 		ActorUID:  claims.Substrate.ActorUID,
 		Node:      claims.Substrate.Node,
+		VolumeIDs: slices.Clone(claims.Substrate.VolumeIDs),
 	}
 	switch claims.Kind {
 	case KindActor:
 		if substrate.Node != "" {
 			return nil, errors.New("an actor's own token carries no node")
+		}
+		if len(substrate.VolumeIDs) > 0 {
+			return nil, errors.New("an actor's own token carries no volume IDs")
 		}
 		wire.Actor = substrate
 	case KindWorkerForActor:

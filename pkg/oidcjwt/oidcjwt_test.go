@@ -31,6 +31,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -221,6 +222,7 @@ func TestVerifyWorkerForActorToken(t *testing.T) {
 			"actorName": "test-actor",
 			"actorUID":  "uid-9999",
 			"node":      "worker-node-1",
+			"volumeIds": []string{"vol-1", "vol-2"},
 		},
 	}
 
@@ -239,6 +241,29 @@ func TestVerifyWorkerForActorToken(t *testing.T) {
 	}
 	if verified.ActorClaims.Node != "worker-node-1" {
 		t.Errorf("got Node %q, want worker-node-1", verified.ActorClaims.Node)
+	}
+	if want := []string{"vol-1", "vol-2"}; !slices.Equal(verified.ActorClaims.VolumeIDs, want) {
+		t.Errorf("got VolumeIDs %v, want %v", verified.ActorClaims.VolumeIDs, want)
+	}
+
+	// An actor's own token must not carry volumeIds.
+	actorClaims := map[string]any{
+		"iss": ti.server.URL,
+		"sub": "actor/test-atespace/test-actor",
+		"aud": []string{testAudience},
+		"exp": now.Add(time.Hour).Unix(),
+		"nbf": now.Add(-time.Minute).Unix(),
+		"iat": now.Add(-time.Minute).Unix(),
+		"jti": "actor-jwt-volume-ids",
+		"actor.ate.dev": map[string]any{
+			"atespace":  "test-atespace",
+			"actorName": "test-actor",
+			"actorUID":  "uid-9999",
+			"volumeIds": []string{"vol-1"},
+		},
+	}
+	if _, err := verifier.Verify(t.Context(), mintTestJWT(t, "worker-key", key, actorClaims)); err == nil {
+		t.Error("Verify() accepted actor token carrying volumeIds")
 	}
 }
 

@@ -695,6 +695,30 @@ func TestValidateMountOptions(t *testing.T) {
 	}
 }
 
+func TestValidateCSIActorTokenAudience(t *testing.T) {
+	runStringRule(t, ValidateCSIActorTokenAudience, []stringRuleCase{
+		{name: "empty", value: ""},
+		{name: "sts audience", value: "api://AzureADTokenExchange"},
+		{name: "wif provider uri", value: "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/pr"},
+		{name: "objectstore audience allowed", value: "objectstore-plugin.ate.dev"},
+		{name: "NUL byte", value: "aud\x00x", wantErr: true},
+		{name: "newline", value: "aud\nx", wantErr: true},
+		{name: "carriage return", value: "aud\rx", wantErr: true},
+		{name: "tab", value: "aud\tx", wantErr: true},
+		{name: "DEL control char", value: "aud\x7f", wantErr: true},
+		{name: "C1 control char", value: "aud\u0085x", wantErr: true},
+		{name: "whitespace only", value: "   ", wantErr: true},
+		{name: "non-breaking space only", value: "\u00a0", wantErr: true},
+		{name: "leading space", value: " https://sts.example.com", wantErr: true},
+		{name: "trailing space", value: "https://sts.example.com ", wantErr: true},
+		{name: "internal space", value: "https://sts.example.com foo", wantErr: true},
+		{name: "unicode line separator", value: "https://sts.example.com\u2028foo", wantErr: true},
+		{name: "unicode paragraph separator", value: "https://sts.example.com\u2029foo", wantErr: true},
+		{name: "unicode format character", value: "https://sts.example.com\u200bfoo", wantErr: true},
+		{name: "invalid UTF-8", value: "https://sts.example.com\xff", wantErr: true},
+	})
+}
+
 func TestValidateHostPort(t *testing.T) {
 	runStringRule(t, ValidateHostPort, []stringRuleCase{
 		{name: "empty is left to presence tags", value: ""},

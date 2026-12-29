@@ -132,6 +132,17 @@ func ValidateCustom_UpdateActorRequest_Actor(ctx context.Context, op operation.O
 	return Validate_ResourceMetadata(ctx, op, fldPath.Child("metadata"), actor.Metadata, nil)
 }
 
+// ValidateCustom_MintWorkerActorJwtRequest_VolumeIds applies the same
+// non-format checks as CsiVolumeStatus.volume_id (no tabs, line breaks, or
+// surrounding whitespace).
+func ValidateCustom_MintWorkerActorJwtRequest_VolumeIds(ctx context.Context, op operation.Operation, fldPath *field.Path, value, _ []string) field.ErrorList {
+	var errs field.ErrorList
+	for i := range value {
+		errs = append(errs, ValidateCSIVolumeID(ctx, op, fldPath.Index(i), &value[i], nil)...)
+	}
+	return errs
+}
+
 // This is needed because DV doesn't have a standard format for IP addresses yet.
 func ValidateCustom_WorkerAssignment_WorkerPodIps(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ []string) field.ErrorList {
 	return validateDualStackIPs(fldPath, value)

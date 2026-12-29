@@ -41,7 +41,7 @@ func validCSIDriver(mutate ...func(*ateapi.CsiDriver)) *ateapi.CsiDriver {
 
 func TestValidateCreateCSIDriverRequest(t *testing.T) {
 	cd := field.NewPath("csi_driver")
-	ep, tlsPath := cd.Child("controller_endpoint"), cd.Child("tls")
+	ep, tlsPath, tokenPath := cd.Child("controller_endpoint"), cd.Child("tls"), cd.Child("actor_token")
 	tests := []struct {
 		name string
 		req  *ateapi.CreateCsiDriverRequest
@@ -81,6 +81,63 @@ func TestValidateCreateCSIDriverRequest(t *testing.T) {
 		{"tls invalid server_name format", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
 			d.Tls = &ateapi.CsiDriverTlsConfig{ServerName: "Bad_Host"}
 		})}, field.ErrorList{field.Invalid(tlsPath.Child("server_name"), nil, "").WithOrigin("format=k8s-long-name")}},
+		{"valid empty actor_token disabled", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{}
+		})}, nil},
+		{"valid enabled actor_token with audience", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "api://AzureADTokenExchange"}
+		})}, nil},
+		{"valid enabled actor_token with objectstore audience", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "objectstore-plugin.ate.dev"}
+		})}, nil},
+		{"valid max-length actor_token audience", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: strings.Repeat("a", 512)}
+		})}, nil},
+		{"valid max-length multibyte actor_token audience", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: strings.Repeat("é", 512)}
+		})}, nil},
+		{"actor_token enabled without audience", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true}
+		})}, field.ErrorList{field.Required(tokenPath.Child("audience"), "")}},
+		{"actor_token disabled with audience", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Audience: "api://AzureADTokenExchange"}
+		})}, field.ErrorList{field.Forbidden(tokenPath.Child("audience"), "")}},
+		{"actor_token disabled with invalid audience reports only forbidden", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: false, Audience: "aud\nline"}
+		})}, field.ErrorList{field.Forbidden(tokenPath.Child("audience"), "")}},
+		{"actor_token disabled with overlong audience", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: false, Audience: strings.Repeat("a", 513)}
+		})}, field.ErrorList{
+			field.Forbidden(tokenPath.Child("audience"), ""),
+			field.TooLong(tokenPath.Child("audience"), "", 512).WithOrigin("maxLength"),
+		}},
+		{"actor_token audience too long", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: strings.Repeat("é", 513)}
+		})}, field.ErrorList{field.TooLong(tokenPath.Child("audience"), "", 512).WithOrigin("maxLength")}},
+		{"actor_token audience control character", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "aud\nline"}
+		})}, field.ErrorList{field.Invalid(tokenPath.Child("audience"), nil, "")}},
+		{"actor_token audience whitespace only", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "   "}
+		})}, field.ErrorList{field.Invalid(tokenPath.Child("audience"), nil, "")}},
+		{"actor_token audience surrounding whitespace", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: " https://sts.example.com "}
+		})}, field.ErrorList{field.Invalid(tokenPath.Child("audience"), nil, "")}},
+		{"actor_token audience internal space", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://sts.example.com foo"}
+		})}, field.ErrorList{field.Invalid(tokenPath.Child("audience"), nil, "")}},
+		{"actor_token audience unicode line separator", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://sts.example.com\u2028foo"}
+		})}, field.ErrorList{field.Invalid(tokenPath.Child("audience"), nil, "")}},
+		{"actor_token audience unicode paragraph separator", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://sts.example.com\u2029foo"}
+		})}, field.ErrorList{field.Invalid(tokenPath.Child("audience"), nil, "")}},
+		{"actor_token audience unicode format character", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://sts.example.com\u200bfoo"}
+		})}, field.ErrorList{field.Invalid(tokenPath.Child("audience"), nil, "")}},
+		{"actor_token audience invalid UTF-8", &ateapi.CreateCsiDriverRequest{CsiDriver: validCSIDriver(func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://sts.example.com\xff"}
+		})}, field.ErrorList{field.Invalid(tokenPath.Child("audience"), nil, "")}},
 	}
 	gates := preview.NewForTest(t)
 	for _, tt := range tests {
@@ -194,19 +251,66 @@ func TestValidateCSIDriverUpdate(t *testing.T) {
 	}
 	cd := field.NewPath("csi_driver")
 	tests := []struct {
-		name   string
-		mutate func(*ateapi.CsiDriver)
-		want   field.ErrorList
+		name      string
+		oldMutate func(*ateapi.CsiDriver)
+		mutate    func(*ateapi.CsiDriver)
+		want      field.ErrorList
 	}{
-		{"valid mutable fields changed", func(d *ateapi.CsiDriver) {
+		{"valid mutable fields changed", nil, func(d *ateapi.CsiDriver) {
 			d.ControllerEndpoint = &ateapi.CsiDriverEndpoint{Host: "10.0.0.2", Port: 9000}
 			d.Tls = &ateapi.CsiDriverTlsConfig{ServerName: "csi.ate-system.svc"}
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "api://AzureADTokenExchange"}
 		}, nil},
-		{"driver_name immutable", func(d *ateapi.CsiDriver) { d.DriverName = "other.csi.k8s.io" }, field.ErrorList{field.Invalid(cd.Child("driver_name"), nil, "").WithOrigin("immutable")}},
-		{"metadata.name immutable", func(d *ateapi.CsiDriver) { d.Metadata.Name = "other" }, field.ErrorList{field.Invalid(cd.Child("metadata", "name"), nil, "").WithOrigin("immutable")}},
-		{"metadata.uid immutable", func(d *ateapi.CsiDriver) { d.Metadata.Uid = "11111111-2222-3333-4444-555555555555" }, field.ErrorList{field.Invalid(cd.Child("metadata", "uid"), nil, "").WithOrigin("immutable")}},
-		{"metadata.create_time immutable", func(d *ateapi.CsiDriver) { d.Metadata.CreateTime = &timestamppb.Timestamp{Seconds: 101} }, field.ErrorList{field.Invalid(cd.Child("metadata", "create_time"), nil, "").WithOrigin("immutable")}},
-		{"metadata.atespace forbidden and immutable", func(d *ateapi.CsiDriver) { d.Metadata.Atespace = "as" }, field.ErrorList{
+		{"valid actor_token audience updated", func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://old.example.com"}
+		}, func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://new.example.com"}
+		}, nil},
+		{"valid actor_token disabled explicitly", func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://old.example.com"}
+		}, func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{}
+		}, nil},
+		{"valid actor_token cleared", func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://old.example.com"}
+		}, func(d *ateapi.CsiDriver) {
+			d.ActorToken = nil
+		}, nil},
+		{"invalid actor_token disabled with audience on update", func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://old.example.com"}
+		}, func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: false, Audience: "https://old.example.com"}
+		}, field.ErrorList{field.Forbidden(cd.Child("actor_token", "audience"), "")}},
+		{"invalid actor_token enabled without audience from disabled", func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: false}
+		}, func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true}
+		}, field.ErrorList{field.Required(cd.Child("actor_token", "audience"), "")}},
+		{"invalid actor_token enabled audience cleared", func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://old.example.com"}
+		}, func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true}
+		}, field.ErrorList{field.Required(cd.Child("actor_token", "audience"), "")}},
+		{"invalid actor_token audience whitespace on update", func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://old.example.com"}
+		}, func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://bad.example.com foo"}
+		}, field.ErrorList{field.Invalid(cd.Child("actor_token", "audience"), nil, "")}},
+		{"invalid actor_token audience control character on update", func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://old.example.com"}
+		}, func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "aud\nline"}
+		}, field.ErrorList{field.Invalid(cd.Child("actor_token", "audience"), nil, "")}},
+		{"invalid actor_token audience too long on update", func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://old.example.com"}
+		}, func(d *ateapi.CsiDriver) {
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: strings.Repeat("a", 513)}
+		}, field.ErrorList{field.TooLong(cd.Child("actor_token", "audience"), "", 512).WithOrigin("maxLength")}},
+		{"driver_name immutable", nil, func(d *ateapi.CsiDriver) { d.DriverName = "other.csi.k8s.io" }, field.ErrorList{field.Invalid(cd.Child("driver_name"), nil, "").WithOrigin("immutable")}},
+		{"metadata.name immutable", nil, func(d *ateapi.CsiDriver) { d.Metadata.Name = "other" }, field.ErrorList{field.Invalid(cd.Child("metadata", "name"), nil, "").WithOrigin("immutable")}},
+		{"metadata.uid immutable", nil, func(d *ateapi.CsiDriver) { d.Metadata.Uid = "11111111-2222-3333-4444-555555555555" }, field.ErrorList{field.Invalid(cd.Child("metadata", "uid"), nil, "").WithOrigin("immutable")}},
+		{"metadata.create_time immutable", nil, func(d *ateapi.CsiDriver) { d.Metadata.CreateTime = &timestamppb.Timestamp{Seconds: 101} }, field.ErrorList{field.Invalid(cd.Child("metadata", "create_time"), nil, "").WithOrigin("immutable")}},
+		{"metadata.atespace forbidden and immutable", nil, func(d *ateapi.CsiDriver) { d.Metadata.Atespace = "as" }, field.ErrorList{
 			field.Forbidden(cd.Child("metadata", "atespace"), ""),
 			field.Invalid(cd.Child("metadata", "atespace"), nil, "").WithOrigin("immutable"),
 		}},
@@ -214,7 +318,7 @@ func TestValidateCSIDriverUpdate(t *testing.T) {
 	gates := preview.NewForTest(t)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assertValidateErr(t, ValidateCSIDriverUpdate(context.Background(), gates, cd, stored(tt.mutate), stored()), tt.want)
+			assertValidateErr(t, ValidateCSIDriverUpdate(context.Background(), gates, cd, stored(tt.mutate), stored(tt.oldMutate)), tt.want)
 		})
 	}
 }

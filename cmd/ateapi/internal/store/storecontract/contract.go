@@ -1842,6 +1842,35 @@ func runExternalVolumeContractTests(t *testing.T, setup func(t *testing.T) store
 		}
 	})
 
+	t.Run("GetExternalVolumes_Batch", func(t *testing.T) {
+		s := setup(t)
+		ctx := context.Background()
+		mustCreateAtespace(t, s, "team-a")
+		mustCreateAtespace(t, s, "team-b")
+
+		empty, err := s.GetExternalVolumes(ctx, nil)
+		if err != nil || empty == nil || len(empty) != 0 {
+			t.Fatalf("GetExternalVolumes(nil) = (%v, %v), want empty non-nil map", empty, err)
+		}
+
+		v1 := storeExternalVolume(t, s, newTestExternalVolume("team-a", "vol-1"))
+		v2 := storeExternalVolume(t, s, newTestExternalVolume("team-a", "vol-2"))
+		v3 := storeExternalVolume(t, s, newTestExternalVolume("team-b", "vol-1"))
+		r1 := resources.ExternalVolumeRef{Atespace: "team-a", Name: "vol-1"}
+		r2 := resources.ExternalVolumeRef{Atespace: "team-a", Name: "vol-2"}
+		r3 := resources.ExternalVolumeRef{Atespace: "team-b", Name: "vol-1"}
+		missing := resources.ExternalVolumeRef{Atespace: "team-a", Name: "missing"}
+
+		got, err := s.GetExternalVolumes(ctx, []resources.ExternalVolumeRef{r1, r2, r1, missing, r3})
+		if err != nil {
+			t.Fatalf("GetExternalVolumes failed: %v", err)
+		}
+		want := map[resources.ExternalVolumeRef]*ateapi.ExternalVolume{r1: v1, r2: v2, r3: v3}
+		if diff := cmp.Diff(want, got, protocmp.Transform()); diff != "" {
+			t.Errorf("GetExternalVolumes mismatch (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("CreateExternalVolume_ReusedName", func(t *testing.T) {
 		s := setup(t)
 		ctx := context.Background()
@@ -4133,6 +4162,45 @@ func runCSIDriverContractTests(t *testing.T, setup func(t *testing.T) store.Inte
 		}
 		if _, err := s.CreateCSIDriver(ctx, newTestCSIDriver("csi-nfs-2", "nfs.csi.k8s.io")); !errors.Is(err, store.ErrDriverNameAlreadyExists) || !errors.Is(err, store.ErrFailedPrecondition) {
 			t.Errorf("duplicate driver_name = %v, want ErrDriverNameAlreadyExists (wrapping ErrFailedPrecondition)", err)
+		}
+
+		// A disabled actor_token message survives storage round-trip, and two
+		// drivers may share the same enabled actor_token audience.
+		emptyToken := newTestCSIDriver("csi-empty-token", "empty-token.csi.example.com")
+		emptyToken.ActorToken = &ateapi.CsiDriverActorTokenConfig{}
+		createdEmpty, err := s.CreateCSIDriver(ctx, emptyToken)
+		if err != nil {
+			t.Fatalf("CreateCSIDriver(empty actor_token) failed: %v", err)
+		}
+		if createdEmpty.GetActorToken() == nil {
+			t.Fatal("CreateCSIDriver dropped empty actor_token message")
+		}
+		gotEmpty, err := s.GetCSIDriverByDriverName(ctx, "empty-token.csi.example.com")
+		if err != nil || gotEmpty.GetActorToken() == nil || !proto.Equal(createdEmpty, gotEmpty) {
+			t.Fatalf("GetCSIDriverByDriverName(empty actor_token) = (%v, %v), want %v", gotEmpty, err, createdEmpty)
+		}
+
+		for _, item := range []struct{ name, driver string }{
+			{"csi-sts-a", "a.sts.csi.example.com"},
+			{"csi-sts-b", "b.sts.csi.example.com"},
+		} {
+			d := newTestCSIDriver(item.name, item.driver)
+			d.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "api://AzureADTokenExchange"}
+			createdSTS, err := s.CreateCSIDriver(ctx, d)
+			if err != nil {
+				t.Fatalf("CreateCSIDriver(%s) failed: %v", item.name, err)
+			}
+			gotSTS, err := s.GetCSIDriverByDriverName(ctx, item.driver)
+			if err != nil || !proto.Equal(createdSTS, gotSTS) {
+				t.Fatalf("GetCSIDriverByDriverName(%s) = (%v, %v), want %v", item.driver, gotSTS, err, createdSTS)
+			}
+			disabledSTS, err := s.UpdateCSIDriver(ctx, item.name, store.PreconditionFrom(createdSTS), func(toUpdate *ateapi.CsiDriver) error {
+				toUpdate.ActorToken = &ateapi.CsiDriverActorTokenConfig{}
+				return nil
+			})
+			if err != nil || disabledSTS.GetActorToken() == nil || disabledSTS.GetActorToken().GetEnabled() {
+				t.Fatalf("UpdateCSIDriver(%s, disable) = (%v, %v), want non-nil disabled actor_token", item.name, disabledSTS, err)
+			}
 		}
 	})
 

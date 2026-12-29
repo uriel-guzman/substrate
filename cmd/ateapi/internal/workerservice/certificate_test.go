@@ -37,8 +37,11 @@ import (
 
 type fakeActorStore struct {
 	store.Interface
-	actors  map[resources.ActorRef]*ateapi.Actor
-	workers map[string]*ateapi.Worker
+	actors                  map[resources.ActorRef]*ateapi.Actor
+	workers                 map[string]*ateapi.Worker
+	externalVolumes         map[resources.ExternalVolumeRef]*ateapi.ExternalVolume
+	externalVolumesErr      error
+	externalVolumeBatchGets int
 }
 
 func (f *fakeActorStore) GetWorker(_ context.Context, name string) (*ateapi.Worker, error) {
@@ -55,6 +58,20 @@ func (f *fakeActorStore) GetActor(_ context.Context, actorRef resources.ActorRef
 		return nil, store.ErrNotFound
 	}
 	return a, nil
+}
+
+func (f *fakeActorStore) GetExternalVolumes(_ context.Context, volumeRefs []resources.ExternalVolumeRef) (map[resources.ExternalVolumeRef]*ateapi.ExternalVolume, error) {
+	f.externalVolumeBatchGets++
+	if f.externalVolumesErr != nil {
+		return nil, f.externalVolumesErr
+	}
+	out := make(map[resources.ExternalVolumeRef]*ateapi.ExternalVolume, len(volumeRefs))
+	for _, ref := range volumeRefs {
+		if ev, ok := f.externalVolumes[ref]; ok {
+			out[ref] = ev
+		}
+	}
+	return out, nil
 }
 
 func newFakeStoreWithActor(atespace, name, uid string) (*fakeActorStore, *ateapi.Actor) {
@@ -81,6 +98,7 @@ func newFakeStoreWithActor(atespace, name, uid string) (*fakeActorStore, *ateapi
 		workers: map[string]*ateapi.Worker{
 			"worker-1": {Metadata: &ateapi.ResourceMetadata{Name: "worker-1"}, NodeName: "node-1"},
 		},
+		externalVolumes: map[resources.ExternalVolumeRef]*ateapi.ExternalVolume{},
 	}, actor
 }
 

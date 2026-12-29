@@ -88,6 +88,11 @@ type ActorClaims struct {
 	ActorName string
 	ActorUID  string
 	Node      string
+	// VolumeIDs lists the verified raw storage volume IDs bound to the actor
+	// on a KindWorkerForActor token, sorted. Empty on all other tokens.
+	// Note that Verify rejects serialized JWTs larger than MaxJWTSize (8 KiB),
+	// even if MintWorkerActorJwt allows up to 32 volume_ids of 256 bytes each.
+	VolumeIDs []string
 }
 
 // Claims contains the verified standard JWT claims and Substrate actor claims.
@@ -225,12 +230,16 @@ func (v *Verifier) Verify(ctx context.Context, rawJWT string) (*Claims, error) {
 	if kind == KindActor && sub.Node != "" {
 		return nil, errors.New("oidcjwt: an actor token carries no node")
 	}
+	if kind == KindActor && len(sub.VolumeIDs) > 0 {
+		return nil, errors.New("oidcjwt: an actor token carries no volume IDs")
+	}
 
 	actorClaims := &ActorClaims{
 		Atespace:  sub.Atespace,
 		ActorName: sub.ActorName,
 		ActorUID:  sub.ActorUID,
 		Node:      sub.Node,
+		VolumeIDs: sub.VolumeIDs,
 	}
 
 	return &Claims{

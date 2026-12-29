@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"go.ate.dev/substrate/api/ateapi/v1"
@@ -42,6 +44,63 @@ func (p *Persistence) GetExternalVolume(ctx context.Context, volumeRef resources
 		return nil, fmt.Errorf("unmarshaling external volume: %w", err)
 	}
 	return volume, nil
+}
+
+func (p *Persistence) GetExternalVolumes(ctx context.Context, volumeRefs []resources.ExternalVolumeRef) (map[resources.ExternalVolumeRef]*ateapi.ExternalVolume, error) {
+	if len(volumeRefs) == 0 {
+		return map[resources.ExternalVolumeRef]*ateapi.ExternalVolume{}, nil
+	}
+	byAtespace := make(map[string][]string)
+	seen := make(map[resources.ExternalVolumeRef]struct{}, len(volumeRefs))
+	for _, ref := range volumeRefs {
+		if _, ok := seen[ref]; ok {
+			continue
+		}
+		seen[ref] = struct{}{}
+		byAtespace[ref.Atespace] = append(byAtespace[ref.Atespace], ref.Name)
+	}
+	// Issue one statement per atespace so each query stays within a single
+	// partition when external_volumes is partitioned by atespace.
+	atespaces := slices.Sorted(maps.Keys(byAtespace))
+	batch := &pgx.Batch{}
+	for _, atespace := range atespaces {
+		batch.Queue(`
+			SELECT name, proto FROM external_volumes
+			WHERE atespace = $1 AND name = ANY($2)`, atespace, byAtespace[atespace])
+	}
+	br := p.pool.SendBatch(ctx, batch)
+	defer br.Close()
+
+	result := make(map[resources.ExternalVolumeRef]*ateapi.ExternalVolume, len(seen))
+	for _, atespace := range atespaces {
+		rows, err := br.Query()
+		if err != nil {
+			return nil, fmt.Errorf("getting external volumes in %q: %w", atespace, err)
+		}
+		for rows.Next() {
+			var name string
+			var protoBytes []byte
+			if err := rows.Scan(&name, &protoBytes); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scanning external volume row: %w", err)
+			}
+			volume := &ateapi.ExternalVolume{}
+			if err := unmarshalRow(protoBytes, volume, "external volume", atespace, name); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			result[resources.ExternalVolumeRef{Atespace: atespace, Name: name}] = volume
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, fmt.Errorf("getting external volumes in %q: %w", atespace, err)
+		}
+	}
+	if err := br.Close(); err != nil {
+		return nil, fmt.Errorf("closing external volumes batch: %w", err)
+	}
+	return result, nil
 }
 
 func (p *Persistence) ListExternalVolumes(ctx context.Context, atespace string, opts store.ListOptions) (store.ListResponse[*ateapi.ExternalVolume], error) {

@@ -2226,6 +2226,35 @@ message CsiDriver {
   //
   // +k8s:optional
   CsiDriverTlsConfig tls = 4;
+
+  // actor_token configures per-actor worker JWT injection on CSI
+  // `NodePublishVolume` calls. When unset or `actor_token.enabled` is false,
+  // no actor JWT is minted or passed to this driver.
+  //
+  // +k8s:optional
+  CsiDriverActorTokenConfig actor_token = 5;
+}
+
+// CsiDriverActorTokenConfig configures worker-for-actor JWT delivery for a CSI
+// driver.
+//
+// +k8s:customValidation # audience required and validated when enabled, forbidden when disabled
+message CsiDriverActorTokenConfig {
+  // Enables per-actor worker JWT injection and pre-expiry refresh on
+  // `NodePublishVolume` calls for this driver.
+  //
+  // +k8s:optional
+  bool enabled = 1;
+
+  // OIDC audience (`aud`) for the minted JWT, such as a cloud workload
+  // identity provider URI or fixed STS audience. Required when `enabled` is
+  // true and must be empty when `enabled` is false. Must be valid UTF-8 and
+  // must not contain control characters, whitespace, or invisible Unicode
+  // format characters.
+  //
+  // +k8s:optional
+  // +k8s:maxLength=512 # matches MintWorkerActorJwtRequest.audiences
+  string audience = 2;
 }
 
 // CsiDriverEndpoint identifies the network address of a CSI Controller service.
@@ -2464,7 +2493,7 @@ message UpdateCsiDriverRequest {
   // csi_driver.metadata.uid and csi_driver.metadata.version are
   // required preconditions.
   //
-  // controller_endpoint and tls are replaced with what the request carries,
+  // controller_endpoint, tls, and actor_token are replaced with what the request carries,
   // and any omitted optional field is cleared. driver_name is immutable.
   //
   // +k8s:required
@@ -3988,6 +4017,21 @@ message MintWorkerActorJwtRequest {
   // +k8s:eachVal=+k8s:minLength=1
   // +k8s:eachVal=+k8s:maxLength=512 # audiences are caller-defined URIs; bound only
   repeated string audiences = 3;
+
+  // Optional subset of the actor's bound external volume IDs
+  // (`ExternalVolume.status.csi.volume_id`) to include in the minted JWT's
+  // `worker-for-actor.ate.dev.volumeIds` claim. Every requested ID must match
+  // a provisioned ExternalVolume bound to the actor while it is `RESUMING`,
+  // `RUNNING`, or `SUSPENDING`. When empty, `volumeIds` is omitted.
+  //
+  // +k8s:optional
+  // +k8s:maxItems=32 # matches ActorStatus.external_volumes
+  // +k8s:listType=set
+  // +k8s:eachVal=+k8s:minLength=1
+  // +k8s:eachVal=+k8s:maxBytes=256 # matches CsiVolumeStatus.volume_id
+  // +k8s:eachVal=+k8s:format=ate-volume-storage-id
+  // +k8s:customValidation # no tabs, line breaks or surrounding whitespace
+  repeated string volume_ids = 4;
 }
 
 // Response message for MintWorkerActorJwt.
@@ -3999,8 +4043,9 @@ message MintWorkerActorJwtResponse {
   // * sub: `worker-for-actor/<atespace>/<name>`.
   // * `worker-for-actor.ate.dev`: A JSON object with the actor's `atespace`,
   //   `actorName`, and `actorUID`, and the `node` the token was minted for,
-  //   the one hosting the actor at that moment. A relying party refuses the
-  //   token once the actor has left that node.
+  //   the one hosting the actor at that moment. When `volume_ids` is set on
+  //   the request, it also carries sorted `volumeIds`. A relying party refuses
+  //   the token once the actor has left that node.
   //
   // A relying party that trusts actor JWTs must not accept this token as the
   // actor, and vice versa.

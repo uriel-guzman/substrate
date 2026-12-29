@@ -1348,3 +1348,50 @@ func TestValidateMintActorJWTRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMintWorkerActorJwtRequest(t *testing.T) {
+	base := func(volumeIDs ...string) *ateapi.MintWorkerActorJwtRequest {
+		return &ateapi.MintWorkerActorJwtRequest{
+			Actor:     &ateapi.ObjectRef{Atespace: "ns1", Name: "id1"},
+			ActorUid:  someActorUID,
+			Audiences: []string{"api://AzureADTokenExchange"},
+			VolumeIds: volumeIDs,
+		}
+	}
+	makeIDs := func(n int) []string {
+		out := make([]string, n)
+		for i := range n {
+			out[i] = fmt.Sprintf("bucket/vol-%d", i)
+		}
+		return out
+	}
+	p := field.NewPath("volume_ids")
+	tests := []struct {
+		name string
+		req  *ateapi.MintWorkerActorJwtRequest
+		want field.ErrorList
+	}{
+		{name: "valid without volume_ids", req: base()},
+		{name: "valid volume_ids with slashes", req: base("bucket/a", "bucket/b/c")},
+		{name: "valid volume_id with interior space", req: base("vol 1")},
+		{name: "valid 32 volume_ids", req: base(makeIDs(32)...)},
+		{name: "valid 256-byte ASCII volume_id", req: base(strings.Repeat("a", 256))},
+		{name: "valid 256-byte multibyte volume_id", req: base(strings.Repeat("é", 128))},
+		{name: "too many volume_ids", req: base(makeIDs(33)...), want: field.ErrorList{field.TooMany(p, 33, 32).WithOrigin("maxItems")}},
+		{name: "duplicate volume_id", req: base("vol-1", "vol-1"), want: field.ErrorList{field.Duplicate(p.Index(1), "vol-1")}},
+		{name: "empty volume_id", req: base(""), want: field.ErrorList{field.TooShort(p.Index(0), "", 1).WithOrigin("minLength")}},
+		{name: "too-long ASCII volume_id", req: base(strings.Repeat("a", 257)), want: field.ErrorList{field.TooLong(p.Index(0), "", 256).WithOrigin("maxBytes")}},
+		{name: "too-long multibyte volume_id", req: base(strings.Repeat("é", 129)), want: field.ErrorList{field.TooLong(p.Index(0), "", 256).WithOrigin("maxBytes")}},
+		{name: "control character in volume_id", req: base("vol\x00x"), want: field.ErrorList{field.Invalid(p.Index(0), nil, "").WithOrigin("format=ate-volume-storage-id")}},
+		{name: "tab in volume_id", req: base("vol\tid"), want: field.ErrorList{field.Invalid(p.Index(0), nil, "")}},
+		{name: "newline in volume_id", req: base("vol\nid"), want: field.ErrorList{field.Invalid(p.Index(0), nil, "")}},
+		{name: "carriage return in volume_id", req: base("vol\rid"), want: field.ErrorList{field.Invalid(p.Index(0), nil, "")}},
+		{name: "surrounding whitespace in volume_id", req: base(" vol-1 "), want: field.ErrorList{field.Invalid(p.Index(0), nil, "")}},
+	}
+	gates := preview.NewForTest(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertValidateErr(t, ValidateMintWorkerActorJwtRequest(context.Background(), gates, tt.req), tt.want)
+		})
+	}
+}

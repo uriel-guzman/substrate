@@ -19,17 +19,21 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/ateletauth/ateletauthtest"
 	"go.ate.dev/substrate/internal/actoridjwt"
 	"go.ate.dev/substrate/internal/apierror"
 	"go.ate.dev/substrate/internal/localjwtauthority"
 	"go.ate.dev/substrate/internal/preview"
+	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/grpc/codes"
 )
 
@@ -96,8 +100,8 @@ func TestMintWorkerActorJwt(t *testing.T) {
 	if !ok || kind != actoridjwt.KindWorkerForActor {
 		t.Fatalf("token kind = %v (ok %v), want KindWorkerForActor under worker-for-actor.ate.dev", kind, ok)
 	}
-	if got, want := *substrate, (actoridjwt.WireSubstrateClaims{Atespace: "team-a", ActorName: "my-actor", ActorUID: actor.GetMetadata().GetUid(), Node: "node-1"}); got != want {
-		t.Errorf("worker-for-actor.ate.dev = %+v, want %+v", got, want)
+	if diff := cmp.Diff(actoridjwt.WireSubstrateClaims{Atespace: "team-a", ActorName: "my-actor", ActorUID: actor.GetMetadata().GetUid(), Node: "node-1"}, *substrate); diff != "" {
+		t.Errorf("worker-for-actor.ate.dev mismatch (-want +got):\n%s", diff)
 	}
 
 	expiresAt := resp.GetExpireTime().AsTime()
@@ -388,6 +392,245 @@ func TestNodeRefusalLogNamesCredential(t *testing.T) {
 			}
 			if !strings.Contains(buf.String(), tc.want) {
 				t.Errorf("log = %q, want it to contain %q", buf.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestMintWorkerActorJwt_VolumeIDs(t *testing.T) {
+	const actorUID = "3b9f1e77-2c4d-4a80-91be-6d5c8f0a7e21"
+	node1Ctx := ateletauthtest.ContextWith(ateletauthtest.CertOn(t, "node-1"))
+	node2Ctx := ateletauthtest.ContextWith(ateletauthtest.CertOn(t, "node-2"))
+	actorRef := &ateapi.ObjectRef{Atespace: "team-a", Name: "my-actor"}
+
+	newServer := func(state ateapi.ActorState, setup func(*fakeActorStore, *ateapi.Actor)) (*Server, *fakeActorStore) {
+		st, actor := newFakeStoreWithActor("team-a", "my-actor", actorUID)
+		actor.Status.State = state
+		if state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+			actor.Status.WorkerAssignment = nil
+			actor.Status.AssignedNode = "node-1"
+		}
+		actor.Status.ExternalVolumes = []*ateapi.ActorExternalVolume{
+			{Name: "v1", ExternalVolume: &ateapi.ObjectRef{Atespace: "team-a", Name: "ev-1"}},
+			{Name: "v2", ExternalVolume: &ateapi.ObjectRef{Atespace: "team-a", Name: "ev-2"}},
+			{Name: "v3", ExternalVolume: &ateapi.ObjectRef{Atespace: "team-a", Name: "ev-3"}},
+			{Name: "v-pending"},
+		}
+		st.externalVolumes[resources.ExternalVolumeRef{Atespace: "team-a", Name: "ev-1"}] = &ateapi.ExternalVolume{
+			Status: &ateapi.ExternalVolumeStatus{Csi: &ateapi.CsiVolumeStatus{DriverName: "a.csi.example.com", VolumeId: "bucket/z"}},
+		}
+		st.externalVolumes[resources.ExternalVolumeRef{Atespace: "team-a", Name: "ev-2"}] = &ateapi.ExternalVolume{
+			Status: &ateapi.ExternalVolumeStatus{Csi: &ateapi.CsiVolumeStatus{DriverName: "a.csi.example.com", VolumeId: "bucket/a"}},
+		}
+		st.externalVolumes[resources.ExternalVolumeRef{Atespace: "team-a", Name: "ev-3"}] = &ateapi.ExternalVolume{
+			Status: &ateapi.ExternalVolumeStatus{Csi: &ateapi.CsiVolumeStatus{DriverName: "b.csi.example.com", VolumeId: "other/x"}},
+		}
+		if setup != nil {
+			setup(st, actor)
+		}
+		return New(st, &fakeControl{}, testAteletSPIFFEID, newTestCAPool(t), testActorJWTIssuer, newTestJWTPool(t), preview.NewForTest(t)), st
+	}
+
+	for _, tc := range []struct {
+		name          string
+		ctx           context.Context
+		state         ateapi.ActorState
+		uid           string
+		volumeIDs     []string
+		setup         func(*fakeActorStore, *ateapi.Actor)
+		wantCode      codes.Code
+		wantVolumeIDs []string
+		wantBatchGets int
+	}{
+		{
+			name:          "empty volume_ids skips batch lookup on suspended actor",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_SUSPENDED,
+			uid:           actorUID,
+			wantCode:      codes.OK,
+			wantBatchGets: 0,
+		},
+		{
+			name:          "subset of volumes across multi-driver actor while RUNNING",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:           actorUID,
+			volumeIDs:     []string{"bucket/z", "bucket/a"},
+			wantCode:      codes.OK,
+			wantVolumeIDs: []string{"bucket/a", "bucket/z"},
+			wantBatchGets: 1,
+		},
+		{
+			name:          "allowed while RESUMING",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_RESUMING,
+			uid:           actorUID,
+			volumeIDs:     []string{"bucket/a"},
+			wantCode:      codes.OK,
+			wantVolumeIDs: []string{"bucket/a"},
+			wantBatchGets: 1,
+		},
+		{
+			name:          "allowed while SUSPENDING",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_SUSPENDING,
+			uid:           actorUID,
+			volumeIDs:     []string{"bucket/a"},
+			wantCode:      codes.OK,
+			wantVolumeIDs: []string{"bucket/a"},
+			wantBatchGets: 1,
+		},
+		{
+			name:          "rejected while SUSPENDED",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_SUSPENDED,
+			uid:           actorUID,
+			volumeIDs:     []string{"bucket/a"},
+			wantCode:      codes.NotFound,
+			wantBatchGets: 0,
+		},
+		{
+			name:          "rejected while CRASHED",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_CRASHED,
+			uid:           actorUID,
+			volumeIDs:     []string{"bucket/a"},
+			wantCode:      codes.NotFound,
+			wantBatchGets: 0,
+		},
+		{
+			name:          "wrong node returns NotFound before batch lookup",
+			ctx:           node2Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:           actorUID,
+			volumeIDs:     []string{"bucket/a"},
+			wantCode:      codes.NotFound,
+			wantBatchGets: 0,
+		},
+		{
+			name:          "stale UID returns Aborted before batch lookup",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:           "11111111-2222-3333-4444-555555555555",
+			volumeIDs:     []string{"bucket/a"},
+			wantCode:      codes.Aborted,
+			wantBatchGets: 0,
+		},
+		{
+			name:          "unbound volume ID rejected",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:           actorUID,
+			volumeIDs:     []string{"bucket/a", "bucket/unowned"},
+			wantCode:      codes.FailedPrecondition,
+			wantBatchGets: 1,
+		},
+		{
+			name:      "missing ExternalVolume row rejected",
+			ctx:       node1Ctx,
+			state:     ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:       actorUID,
+			volumeIDs: []string{"bucket/a"},
+			setup: func(st *fakeActorStore, _ *ateapi.Actor) {
+				delete(st.externalVolumes, resources.ExternalVolumeRef{Atespace: "team-a", Name: "ev-2"})
+			},
+			wantCode:      codes.FailedPrecondition,
+			wantBatchGets: 1,
+		},
+		{
+			name:      "unprovisioned ExternalVolume rejected",
+			ctx:       node1Ctx,
+			state:     ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:       actorUID,
+			volumeIDs: []string{"bucket/a"},
+			setup: func(st *fakeActorStore, _ *ateapi.Actor) {
+				st.externalVolumes[resources.ExternalVolumeRef{Atespace: "team-a", Name: "ev-2"}] = &ateapi.ExternalVolume{}
+			},
+			wantCode:      codes.FailedPrecondition,
+			wantBatchGets: 1,
+		},
+		{
+			name:      "empty VolumeId on CsiVolumeStatus rejected",
+			ctx:       node1Ctx,
+			state:     ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:       actorUID,
+			volumeIDs: []string{"bucket/a"},
+			setup: func(st *fakeActorStore, _ *ateapi.Actor) {
+				st.externalVolumes[resources.ExternalVolumeRef{Atespace: "team-a", Name: "ev-2"}] = &ateapi.ExternalVolume{
+					Status: &ateapi.ExternalVolumeStatus{Csi: &ateapi.CsiVolumeStatus{DriverName: "a.csi.example.com"}},
+				}
+			},
+			wantCode:      codes.FailedPrecondition,
+			wantBatchGets: 1,
+		},
+		{
+			name:          "zero bound volumes skips batch lookup",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:           actorUID,
+			volumeIDs:     []string{"bucket/a"},
+			setup:         func(_ *fakeActorStore, a *ateapi.Actor) { a.Status.ExternalVolumes = nil },
+			wantCode:      codes.FailedPrecondition,
+			wantBatchGets: 0,
+		},
+		{
+			name:      "cross-atespace ExternalVolume ref rejected",
+			ctx:       node1Ctx,
+			state:     ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:       actorUID,
+			volumeIDs: []string{"bucket/a"},
+			setup: func(_ *fakeActorStore, a *ateapi.Actor) {
+				a.Status.ExternalVolumes = []*ateapi.ActorExternalVolume{
+					{Name: "v1", ExternalVolume: &ateapi.ObjectRef{Atespace: "team-b", Name: "ev-1"}},
+				}
+			},
+			wantCode:      codes.FailedPrecondition,
+			wantBatchGets: 0,
+		},
+		{
+			name:          "store error returns Internal",
+			ctx:           node1Ctx,
+			state:         ateapi.ActorState_ACTOR_STATE_RUNNING,
+			uid:           actorUID,
+			volumeIDs:     []string{"bucket/a"},
+			setup:         func(st *fakeActorStore, _ *ateapi.Actor) { st.externalVolumesErr = errors.New("boom") },
+			wantCode:      codes.Internal,
+			wantBatchGets: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, st := newServer(tc.state, tc.setup)
+			resp, err := s.MintWorkerActorJwt(tc.ctx, &ateapi.MintWorkerActorJwtRequest{
+				Actor:     actorRef,
+				ActorUid:  tc.uid,
+				Audiences: []string{"api://AzureADTokenExchange"},
+				VolumeIds: tc.volumeIDs,
+			})
+			if got := apierror.Code(err); got != tc.wantCode {
+				t.Fatalf("code = %v, want %v (err: %v)", got, tc.wantCode, err)
+			}
+			if st.externalVolumeBatchGets != tc.wantBatchGets {
+				t.Errorf("GetExternalVolumes calls = %d, want %d", st.externalVolumeBatchGets, tc.wantBatchGets)
+			}
+			if tc.wantCode != codes.OK {
+				return
+			}
+			claims := decodeJWTClaims(t, resp.GetActorJwt())
+			_, sub, ok := claims.Substrate()
+			if !ok {
+				t.Fatal("missing substrate claims")
+			}
+			if !slices.Equal(sub.VolumeIDs, tc.wantVolumeIDs) {
+				t.Errorf("volumeIds = %v, want %v", sub.VolumeIDs, tc.wantVolumeIDs)
+			}
+			if len(tc.wantVolumeIDs) == 0 {
+				rawPayload, err := base64.RawURLEncoding.DecodeString(strings.Split(resp.GetActorJwt(), ".")[1])
+				if err != nil {
+					t.Fatalf("decode raw payload: %v", err)
+				}
+				if strings.Contains(string(rawPayload), `"volumeIds"`) {
+					t.Errorf("raw payload unexpectedly contains volumeIds: %s", rawPayload)
+				}
 			}
 		})
 	}

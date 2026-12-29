@@ -383,6 +383,9 @@ func decodeSubstrateClaims(raw parseClaims) (SubstrateClaims, error) {
 	if !ok {
 		return SubstrateClaims{}, errors.New("token carries both actor.ate.dev and worker-for-actor.ate.dev")
 	}
+	if kind == actoridjwt.KindActor && len(claims.VolumeIDs) > 0 {
+		return SubstrateClaims{}, errors.New("actor.ate.dev token carries volumeIds")
+	}
 	return SubstrateClaims{Kind: kind, Substrate: claims}, nil
 }
 

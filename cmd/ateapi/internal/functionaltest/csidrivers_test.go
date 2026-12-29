@@ -356,6 +356,126 @@ func TestUpdateCSIDriver(t *testing.T) {
 	}
 }
 
+// Creates a CsiDriver with actor_token disabled, enables it with an audience,
+// updates the audience, sets it back to disabled, clears actor_token, and
+// verifies that each update persists, increments metadata.version, and leaves
+// all other fields unchanged.
+func TestCSIDriver_ActorToken_CreateAndUpdate(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
+
+	in := newCSIDriver("csi-token", "token.csi.example.com")
+	in.ActorToken = &ateapi.CsiDriverActorTokenConfig{}
+	created, err := h.Control.CreateCsiDriver(t.Context(), &ateapi.CreateCsiDriverRequest{CsiDriver: proto.CloneOf(in)})
+	if err != nil {
+		t.Fatalf("CreateCsiDriver(disabled actor_token): %v", err)
+	}
+	if diff := cmp.Diff(in, created, protocmp.Transform(), ignoreCreatedMetadata); diff != "" {
+		t.Fatalf("CreateCsiDriver mismatch (-want +got):\n%s", diff)
+	}
+
+	steps := []struct {
+		name string
+		cfg  *ateapi.CsiDriverActorTokenConfig
+	}{
+		{"enable", &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://old.example.com"}},
+		{"change audience", &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://new.example.com"}},
+		{"disable", &ateapi.CsiDriverActorTokenConfig{}},
+		{"clear", nil},
+	}
+	cur := created
+	for _, step := range steps {
+		want := proto.CloneOf(cur)
+		want.ActorToken = step.cfg
+		updated, err := h.Control.UpdateCsiDriver(t.Context(), &ateapi.UpdateCsiDriverRequest{CsiDriver: proto.CloneOf(want)})
+		if err != nil {
+			t.Fatalf("UpdateCsiDriver(%s): %v", step.name, err)
+		}
+		if diff := cmp.Diff(want, updated, protocmp.Transform(), ignoreVersion, ignoreUpdateTime); diff != "" {
+			t.Fatalf("UpdateCsiDriver(%s) mismatch (-want +got):\n%s", step.name, diff)
+		}
+		if updated.GetMetadata().GetVersion() != cur.GetMetadata().GetVersion()+1 {
+			t.Fatalf("UpdateCsiDriver(%s) version = %d, want %d", step.name, updated.GetMetadata().GetVersion(), cur.GetMetadata().GetVersion()+1)
+		}
+		got, err := h.Control.GetCsiDriver(t.Context(), &ateapi.GetCsiDriverRequest{CsiDriver: &ateapi.ObjectRef{Name: "csi-token"}})
+		if err != nil {
+			t.Fatalf("GetCsiDriver(%s): %v", step.name, err)
+		}
+		if diff := cmp.Diff(updated, got, protocmp.Transform()); diff != "" {
+			t.Fatalf("GetCsiDriver(%s) mismatch (-want +got):\n%s", step.name, diff)
+		}
+		cur = updated
+	}
+}
+
+// Creates two CsiDrivers with the same enabled actor_token audience and
+// verifies that both succeed and preserve the shared audience.
+func TestCSIDriver_ActorToken_SharedAudience(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
+
+	const sharedAud = "api://AzureADTokenExchange"
+	for _, item := range []struct{ name, driver string }{
+		{"csi-sts-1", "one.sts.example.com"},
+		{"csi-sts-2", "two.sts.example.com"},
+	} {
+		want := newCSIDriver(item.name, item.driver)
+		want.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: sharedAud}
+		created, err := h.Control.CreateCsiDriver(t.Context(), &ateapi.CreateCsiDriverRequest{CsiDriver: proto.CloneOf(want)})
+		if err != nil {
+			t.Fatalf("CreateCsiDriver(%s): %v", item.name, err)
+		}
+		if diff := cmp.Diff(want, created, protocmp.Transform(), ignoreCreatedMetadata); diff != "" {
+			t.Fatalf("CreateCsiDriver(%s) mismatch (-want +got):\n%s", item.name, diff)
+		}
+	}
+}
+
+// Attempts invalid actor_token updates on an existing CsiDriver and verifies
+// that each fails with INVALID_ARGUMENT naming csi_driver.actor_token.audience
+// and leaves the stored resource unchanged.
+func TestCSIDriver_ActorToken_InvalidUpdateLeavesUnchanged(t *testing.T) {
+	t.Parallel()
+	h := harness.New(t, harness.WithPreviewClient(), harness.WithPreviewServer(preview.GateExternalVolumes))
+
+	in := newCSIDriver("csi-token-invalid", "invalid-token.csi.example.com")
+	in.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://sts.example.com"}
+	created, err := h.Control.CreateCsiDriver(t.Context(), &ateapi.CreateCsiDriverRequest{CsiDriver: in})
+	if err != nil {
+		t.Fatalf("CreateCsiDriver: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		cfg        *ateapi.CsiDriverActorTokenConfig
+		wantPrefix string
+	}{
+		{"enabled without audience", &ateapi.CsiDriverActorTokenConfig{Enabled: true}, "csi_driver.actor_token.audience: Required value"},
+		{"disabled with audience", &ateapi.CsiDriverActorTokenConfig{Enabled: false, Audience: "https://sts.example.com"}, "csi_driver.actor_token.audience: Forbidden"},
+		{"control character", &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "aud\nline"}, "csi_driver.actor_token.audience: Invalid value"},
+		{"surrounding whitespace", &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: " https://sts.example.com "}, "csi_driver.actor_token.audience: Invalid value"},
+		{"internal whitespace", &ateapi.CsiDriverActorTokenConfig{Enabled: true, Audience: "https://sts.example.com foo"}, "csi_driver.actor_token.audience: Invalid value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := proto.CloneOf(created)
+			req.ActorToken = tc.cfg
+			_, err := h.Control.UpdateCsiDriver(t.Context(), &ateapi.UpdateCsiDriverRequest{CsiDriver: req})
+			if status.Code(err) != codes.InvalidArgument {
+				t.Errorf("UpdateCsiDriver = %v, want InvalidArgument", err)
+			} else if msg := status.Convert(err).Message(); !strings.HasPrefix(msg, tc.wantPrefix) {
+				t.Errorf("error message = %q, want prefix %q", msg, tc.wantPrefix)
+			}
+			got, err := h.Control.GetCsiDriver(t.Context(), &ateapi.GetCsiDriverRequest{CsiDriver: &ateapi.ObjectRef{Name: "csi-token-invalid"}})
+			if err != nil {
+				t.Fatalf("GetCsiDriver: %v", err)
+			}
+			if diff := cmp.Diff(created, got, protocmp.Transform()); diff != "" {
+				t.Errorf("CsiDriver changed after refused update (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // Updating a CsiDriver requires the global owner role. No role and global
 // viewer are denied without mutating the driver.
 func TestUpdateCSIDriver_Authorization(t *testing.T) {
@@ -507,6 +627,16 @@ func TestCSIDriver_ValidationError(t *testing.T) {
 				return err
 			},
 			wantContains: "server_name: Required value",
+		},
+		{
+			name: "invalid actor_token on create",
+			call: func() error {
+				bad := newCSIDriver("csi-nfs", "nfs.csi.k8s.io")
+				bad.ActorToken = &ateapi.CsiDriverActorTokenConfig{Enabled: true}
+				_, err := h.Control.CreateCsiDriver(t.Context(), &ateapi.CreateCsiDriverRequest{CsiDriver: bad})
+				return err
+			},
+			wantContains: "actor_token.audience: Required value",
 		},
 		{
 			name: "missing ref on get",
